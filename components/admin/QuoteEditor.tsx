@@ -10,7 +10,7 @@ import {
 import { createProjectFromQuote } from '@/app/admin/projects/actions';
 import { getProductById } from '@/app/admin/products/actions';
 import { fechaEmisionISO } from '@/lib/quote-date';
-import { FORMAS_PAGO } from '@/lib/quote-terms';
+import { FORMAS_PAGO, totalConTarjeta, COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
 import ProductEditForm, { type Product as FullProduct } from '@/app/admin/products/[id]/ProductEditForm';
 
 // ─── Tipos locales ────────────────────────────────────────────────────────────
@@ -28,6 +28,8 @@ interface ProductOption {
 interface InstallationOption {
   id: string;
   nombre_instalacion: string;
+  direccion?: string | null;
+  comuna?: string | null;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -696,13 +698,16 @@ export default function QuoteEditor({
   products,
   installations,
   existingProjectId,
+  comisionTarjetaPct = COMISION_TARJETA_PCT_DEFAULT,
 }: {
   quote: Quote;
   products: ProductOption[];
   installations: InstallationOption[];
   existingProjectId?: string | null;
+  comisionTarjetaPct?: number;
 }) {
   const [isPending, start] = useTransition();
+  const [projectError, setProjectError] = useState<string | null>(null);
   const [showPanel, setShowPanel] = useState(true);
   const [condiciones, setCondiciones] = useState(quote.client_notes ?? '');
   const condicionesRef = useRef<HTMLTextAreaElement>(null);
@@ -839,13 +844,20 @@ export default function QuoteEditor({
               </Link>
             ) : (
               <button
-                onClick={() => start(async () => { await createProjectFromQuote(quote.id); })}
+                onClick={() => start(async () => {
+                  setProjectError(null);
+                  const r = await createProjectFromQuote(quote.id);
+                  if (r && 'error' in r && r.error) setProjectError(r.error);
+                })}
                 disabled={isPending}
                 className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-xl text-sm font-semibold transition-colors disabled:opacity-50"
               >
                 🏗️ Crear proyecto
               </button>
             )
+          )}
+          {projectError && (
+            <span className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-1.5 max-w-sm">{projectError}</span>
           )}
           <button
             onClick={() => start(async () => {
@@ -984,7 +996,7 @@ export default function QuoteEditor({
 
             {/* Condiciones comerciales y datos bancarios */}
             {(() => {
-              const totalTarjeta = Math.round(total * (1 + 0.0127 * 1.19));
+              const totalTarjeta = totalConTarjeta(total, comisionTarjetaPct);
               return (
                 <div className="px-5 py-4 border-t border-gray-100 grid grid-cols-1 sm:grid-cols-2 gap-6 text-xs text-gray-600">
                   {/* Datos bancarios */}
@@ -1090,18 +1102,32 @@ export default function QuoteEditor({
                 <input name="client_phone" type="tel" defaultValue={quote.client_phone ?? ''}
                   className="w-full border border-gray-200 rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-[#389fe0]" />
               </label>
-              {installations.length > 0 && (
-                <label className="block">
-                  <span className="text-xs text-gray-500 mb-1 block">Instalación</span>
-                  <select name="installation_id" defaultValue={quote.installation_id ?? ''}
-                    className="w-full border border-gray-200 rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-[#389fe0]">
-                    <option value="">— Sin especificar —</option>
+              <label className="block">
+                <span className="text-xs text-gray-500 mb-1 block">Instalación <span className="text-red-500">*</span></span>
+                {installations.length > 0 ? (
+                  <select name="installation_id" required
+                    defaultValue={quote.installation_id ?? (installations.length === 1 ? installations[0].id : '')}
+                    className={`w-full border rounded-lg px-3 py-2 text-xs focus:outline-none focus:border-[#389fe0] ${
+                      quote.installation_id ? 'border-gray-200' : 'border-amber-300 bg-amber-50/40'}`}>
+                    <option value="" disabled>— Selecciona la instalación —</option>
                     {installations.map((i) => (
-                      <option key={i.id} value={i.id}>{i.nombre_instalacion}</option>
+                      <option key={i.id} value={i.id}>
+                        {i.nombre_instalacion}{i.direccion ? ` — ${i.direccion}${i.comuna ? `, ${i.comuna}` : ''}` : ''}
+                      </option>
                     ))}
                   </select>
-                </label>
-              )}
+                ) : (
+                  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-lg px-3 py-2">
+                    {quote.client_id ? (
+                      <>El cliente no tiene instalaciones.{' '}
+                        <Link href={`/admin/clients/${quote.client_id}`} className="font-semibold underline">Agregar instalación →</Link></>
+                    ) : 'Convierte el lead a cliente para asignar la instalación.'}
+                  </p>
+                )}
+                {installations.length > 0 && !quote.installation_id && (
+                  <span className="text-[11px] text-amber-700 mt-1 block">Guarda para dejarla asignada (requerida para crear el proyecto).</span>
+                )}
+              </label>
               <label className="block">
                 <span className="text-xs text-gray-500 mb-1 block">Validez (días)</span>
                 <input name="validity_days" type="number" min="1" defaultValue={quote.validity_days}

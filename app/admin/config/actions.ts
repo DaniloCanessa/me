@@ -33,6 +33,9 @@ export async function updateConfigParam(id: string, rawValue: string) {
   } else {
     const n = parseFloat(rawValue);
     if (isNaN(n)) return { error: 'Valor numérico no válido' };
+    if (param?.key === 'pagos.comision_tarjeta_pct' && (n < 0 || n > 10)) {
+      return { error: 'La comisión es un % neto entre 0 y 10 (ej: 1.27)' };
+    }
     value = n;
   }
 

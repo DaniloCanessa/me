@@ -105,6 +105,10 @@ const nextConfig: NextConfig = {
   },
   redirects,
   headers,
+  // Facturas de venta (PDF) se suben por Server Action: el tope por defecto es 1 MB.
+  experimental: {
+    serverActions: { bodySizeLimit: '4mb' },
+  },
 };
 
 export default nextConfig;

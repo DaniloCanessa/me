@@ -19,6 +19,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   regulatory: 'Regulatorio',
   whatsapp:   'WhatsApp',
   social:     'Redes sociales',
+  pagos:      'Pagos',
 };
 
 // Categorías cuyos valores son texto libre (no números)
@@ -82,7 +83,7 @@ export default function ConfigTable({ params }: { params: ConfigParam[] }) {
     });
   }
 
-  const categoryOrder = ['simulator', 'battery', 'business', 'regulatory', 'whatsapp', 'social'];
+  const categoryOrder = ['simulator', 'battery', 'business', 'pagos', 'regulatory', 'whatsapp', 'social'];
   const sortedCategories = [
     ...categoryOrder.filter((c) => grouped[c]),
     ...Object.keys(grouped).filter((c) => !categoryOrder.includes(c)),

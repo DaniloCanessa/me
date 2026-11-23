@@ -1,6 +1,7 @@
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { CHILE_BT1, DFL4, SOLAR_DEFAULTS, BUSINESS_DEFAULTS } from '@/lib/constants';
 import type { SimulatorConfig } from '@/lib/types';
+import { COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
 
 const DEFAULTS: SimulatorConfig = {
   kwhPriceCLP:            CHILE_BT1.referenceKWhPriceCLP,
@@ -129,6 +130,22 @@ export async function getSocialConfig(): Promise<SocialConfig> {
     };
   } catch {
     return SOCIAL_DEFAULTS;
+  }
+}
+
+// Comisión de Transbank (% neto, sin IVA) para el pago con tarjeta.
+export async function getComisionTarjetaPct(): Promise<number> {
+  try {
+    const db = getSupabaseAdmin();
+    const { data } = await db
+      .from('config_parameters')
+      .select('value')
+      .eq('key', 'pagos.comision_tarjeta_pct')
+      .maybeSingle();
+    const n = Number(data?.value);
+    return data && isFinite(n) && n >= 0 ? n : COMISION_TARJETA_PCT_DEFAULT;
+  } catch {
+    return COMISION_TARJETA_PCT_DEFAULT;
   }
 }
 

@@ -2,6 +2,7 @@ import { notFound } from 'next/navigation';
 import { getQuote } from '@/lib/db/quotes';
 import { getSupabaseAdmin } from '@/lib/supabase';
 import QuoteEditor from '@/components/admin/QuoteEditor';
+import { getComisionTarjetaPct } from '@/lib/db/config';
 
 async function getProducts() {
   const db = getSupabaseAdmin();
@@ -30,7 +31,7 @@ async function getInstallations(clientId: string | null) {
   const db = getSupabaseAdmin();
   const { data } = await db
     .from('installations')
-    .select('id, nombre_instalacion')
+    .select('id, nombre_instalacion, direccion, comuna')
     .eq('client_id', clientId)
     .eq('is_active', true);
   return data ?? [];
@@ -51,10 +52,11 @@ export default async function QuoteEditorPage({ params }: { params: Promise<{ id
   const quote = await getQuote(id);
   if (!quote) notFound();
 
-  const [products, installations, existingProjectId] = await Promise.all([
+  const [products, installations, existingProjectId, comisionTarjetaPct] = await Promise.all([
     getProducts(),
     getInstallations(quote.client_id),
     getProjectForQuote(id),
+    getComisionTarjetaPct(),
   ]);
 
   return (
@@ -64,6 +66,7 @@ export default async function QuoteEditorPage({ params }: { params: Promise<{ id
       products={products}
       installations={installations}
       existingProjectId={existingProjectId}
+      comisionTarjetaPct={comisionTarjetaPct}
     />
   );
 }

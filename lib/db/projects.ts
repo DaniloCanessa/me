@@ -101,25 +101,47 @@ export async function getProjectCosts(projectId: string): Promise<ProjectCost[]>
   return (data ?? []) as ProjectCost[];
 }
 
+// Factura de venta que respalda un pago (sales_invoices, enlazada por
+// sales_invoice_payments.project_payment_id).
+export type ProjectPaymentInvoice = {
+  id: string;
+  folio: string | null;
+  fecha_emision: string;
+  neto_clp: number;
+  iva_clp: number;
+  total_clp: number;
+  image_path: string | null;
+  estado: string;
+  doc_url?: string | null;   // URL firmada del PDF (la arma la página)
+};
+
 export type ProjectPayment = {
   id: string;
   project_id: string;
-  monto_clp: number;
+  monto_clp: number;          // lo recibido en la cuenta (tarjeta: lo depositado por Transbank)
   fecha: string;
   metodo: string;
   referencia: string | null;
   notas: string | null;
   created_at: string;
+  comision_clp?: number;      // c/IVA = total factura − monto depositado (solo tarjeta)
+  factura?: ProjectPaymentInvoice | null;
 };
 
 export async function getProjectPayments(projectId: string): Promise<ProjectPayment[]> {
   const db = getSupabaseAdmin();
   const { data } = await db
     .from('project_payments')
-    .select('*')
+    .select('*, sales_invoice_payments(sales_invoices(id, folio, fecha_emision, neto_clp, iva_clp, total_clp, image_path, estado))')
     .eq('project_id', projectId)
     .order('fecha', { ascending: false });
-  return (data ?? []) as ProjectPayment[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return ((data ?? []) as any[]).map(({ sales_invoice_payments: links, ...p }) => ({
+    ...p,
+    monto_clp:    Number(p.monto_clp) || 0,
+    comision_clp: Number(p.comision_clp) || 0,
+    factura:      links?.[0]?.sales_invoices ?? null,
+  })) as ProjectPayment[];
 }
 
 export type ProjectPurchase = {
@@ -141,6 +163,8 @@ export type ProjectPurchase = {
   // monto ya lo incluye (absorbs). En un anticipo: ambos null/false.
   settles_anticipo_id: string | null;
   absorbs_anticipo: boolean;
+  comprobante_path?: string | null; // comprobante de pago al proveedor (bucket receipts)
+  grupo_id?: string | null;         // líneas de una misma compra/factura (varios ítems)
 };
 
 export async function getProjectPurchases(projectId: string): Promise<ProjectPurchase[]> {
@@ -170,4 +194,31 @@ export async function getProjectsByClient(clientId: string): Promise<ProjectRow[
     client_name:  (p.clients as { nombre: string })?.nombre ?? '—',
     quote_number: (p.quotes  as { quote_number: string } | null)?.quote_number ?? null,
   }));
+}
+
+// ─── Etapas (Carta Gantt) ────────────────────────────────────────────────────
+// Las fechas no se guardan: se calculan con lib/gantt.ts (scheduleStages).
+
+export type ProjectStage = {
+  id: string;
+  project_id: string;
+  nombre: string;
+  responsable: string | null;
+  duracion_dias: number;
+  paralela: boolean;
+  avance_pct: number;
+  notas: string | null;
+  inicio_manual: string | null; // YYYY-MM-DD; null = automático (encadenada)
+  sort_order: number;
+};
+
+export async function getProjectStages(projectId: string): Promise<ProjectStage[]> {
+  const db = getSupabaseAdmin();
+  const { data } = await db
+    .from('project_stages')
+    .select('id, project_id, nombre, responsable, duracion_dias, paralela, avance_pct, notas, inicio_manual, sort_order')
+    .eq('project_id', projectId)
+    .order('sort_order', { ascending: true })
+    .order('created_at', { ascending: true });
+  return (data ?? []) as ProjectStage[];
 }

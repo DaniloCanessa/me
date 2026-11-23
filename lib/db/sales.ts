@@ -53,7 +53,7 @@ export type SalesInvoicePayment = {
   sales_invoice_id: string;
   fecha: string;
   monto_clp: number;
-  metodo: 'transferencia' | 'cheque' | 'efectivo' | 'credito' | 'otro';
+  metodo: 'transferencia' | 'cheque' | 'efectivo' | 'credito' | 'debito' | 'otro';
   referencia: string | null;
   notas: string | null;
   project_payment_id: string | null;

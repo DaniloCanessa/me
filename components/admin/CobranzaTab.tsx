@@ -228,7 +228,8 @@ export default function CobranzaTab({ invoices }: { invoices: SalesInvoiceWithPa
                             <option value="transferencia">Transferencia</option>
                             <option value="cheque">Cheque</option>
                             <option value="efectivo">Efectivo</option>
-                            <option value="credito">Crédito</option>
+                            <option value="credito">Tarjeta de crédito</option>
+                            <option value="debito">Tarjeta de débito</option>
                             <option value="otro">Otro</option>
                           </select>
                         </div>

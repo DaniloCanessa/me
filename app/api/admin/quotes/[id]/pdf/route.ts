@@ -7,6 +7,7 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { getQuote } from '@/lib/db/quotes';
 import { QuotePDF } from '@/lib/pdf/QuotePDF';
+import { getComisionTarjetaPct } from '@/lib/db/config';
 import { cookies } from 'next/headers';
 import { jwtVerify } from 'jose';
 
@@ -40,7 +41,8 @@ export async function GET(
   const logoBuffer = readFileSync(join(process.cwd(), 'public/images/logotipo.png'));
   const logoSrc = `data:image/png;base64,${logoBuffer.toString('base64')}`;
 
-  const el = createElement(QuotePDF, { quote, logoSrc }) as unknown as ReactElement<DocumentProps>;
+  const comisionTarjetaPct = await getComisionTarjetaPct();
+  const el = createElement(QuotePDF, { quote, logoSrc, comisionTarjetaPct }) as unknown as ReactElement<DocumentProps>;
   const buffer = await renderToBuffer(el);
 
   return new NextResponse(new Uint8Array(buffer), {

@@ -1,15 +1,24 @@
 'use client';
 
-import { useState, useTransition, useEffect, Fragment } from 'react';
+import { useState, useTransition, useEffect, useRef, Fragment } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   updateProject, upsertProjectItem, deleteProjectItem,
   addProjectCost, deleteProjectCost,
   reimportItemsFromQuote, importCostsAsPurchases,
-  addProjectPayment, deleteProjectPayment,
-  addProjectPurchase, updateProjectPurchase, deleteProjectPurchase, addProjectPurchaseBulk,
+  addProjectPayment, deleteProjectPayment, removePaymentInvoice,
+  addProjectPurchase, updateProjectPurchase, deleteProjectPurchase, addMultiPurchaseInvoice,
 } from '../actions';
-import type { ProjectRow, ProjectItem, ProjectCost, ProjectPayment, ProjectPurchase } from '@/lib/db/projects';
+import type { ProjectRow, ProjectItem, ProjectCost, ProjectPayment, ProjectPurchase, ProjectStage } from '@/lib/db/projects';
+import { COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
+import PaymentInvoiceForm from './PaymentInvoiceForm';
+import EditPaymentModal from './EditPaymentModal';
+import AnticipoInvoiceForm from './AnticipoInvoiceForm';
+import ComprobanteButton from './ComprobanteButton';
+import PendingInvoicesPanel from './PendingInvoicesPanel';
+import InstallationCard, { type InstallationInfo } from './InstallationCard';
+import GanttTab from './GanttTab';
+import { scheduleStages, subEstadoProyecto, finPlanificado, SUB_ESTADO_INFO } from '@/lib/gantt';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -47,11 +56,12 @@ const METODO_LABELS: Record<string, string> = {
   transferencia: 'Transferencia',
   cheque:        'Cheque',
   efectivo:      'Efectivo',
-  credito:       'Crédito',
+  credito:       'Tarjeta de crédito',
+  debito:        'Tarjeta de débito',
   otro:          'Otro',
 };
 
-type Tab = 'resumen' | 'items' | 'compras' | 'costos' | 'pagos' | 'cuenta' | 'cotizacion';
+type Tab = 'resumen' | 'gantt' | 'items' | 'compras' | 'costos' | 'pagos' | 'cuenta' | 'cotizacion';
 
 type QuoteItem = { id: string; description: string; quantity: number; unit_price_clp: number; costo_proveedor_clp: number; total_clp: number };
 
@@ -99,6 +109,19 @@ function PurchaseForm({
   const [selectedItemId, setSelectedItemId] = useState(defaultItemId || '');
   const totalLinea = Math.round(cantidad * precioUnitario);
   const showCostoReferencia = selectedItemId === ''; // Solo cuando "Sin ítem específico"
+  // Avance de pago: costo cotizado del ítem (neto) y a qué % equivale esta compra
+  const itemSel = items.find(i => i.id === (defaultItemId ?? selectedItemId));
+  const costoItemNeto = itemSel ? Math.round((itemSel.costo_proveedor_clp || 0) * (itemSel.quantity || 0)) : 0;
+  const totalNeto = conIva ? totalLinea / 1.19 : totalLinea;
+  const pctDelItem = costoItemNeto > 0 ? (totalNeto / costoItemNeto) * 100 : 0;
+  const [pctStr, setPctStr] = useState('');
+  function aplicarPct(raw: string, iva = conIva) {
+    setPctStr(raw);
+    const p = parseFloat(raw.replace(',', '.'));
+    if (!costoItemNeto || isNaN(p)) return;
+    setCantidad(1);
+    setPrecioUnitario(Math.round(costoItemNeto * (p / 100) * (iva ? 1.19 : 1)));
+  }
   const purchaseConIvaLocal = (p: ProjectPurchase) => (p.con_iva ? p.monto_clp : Math.round(p.monto_clp * 1.19));
   return (
     <form onSubmit={onSubmit} className="flex flex-wrap gap-3 items-end">
@@ -175,9 +198,20 @@ function PurchaseForm({
       <div className="w-24">
         <label className="text-xs text-gray-500 mb-1 block">Cantidad</label>
         <input name="cantidad_comprada" type="number" step="0.01" required min={0}
-          value={cantidad} onChange={e => setCantidad(parseFloat(e.target.value) || 0)}
+          value={cantidad} onChange={e => { setCantidad(parseFloat(e.target.value) || 0); setPctStr(''); }}
           className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
       </div>
+
+      {costoItemNeto > 0 && (
+        <div className="w-24">
+          <label className="text-xs text-gray-500 mb-1 block" title={`Costo cotizado del ítem: ${clp(costoItemNeto)} neto`}>% del ítem</label>
+          <input type="text" inputMode="decimal" placeholder="Ej: 70"
+            value={pctStr || (totalLinea > 0 ? pctDelItem.toFixed(1).replace('.', ',') : '')}
+            onChange={e => aplicarPct(e.target.value)}
+            onFocus={e => e.target.select()}
+            className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm tabular-nums focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
+        </div>
+      )}
 
       {showCostoReferencia && (
         <div className="w-32">
@@ -193,7 +227,11 @@ function PurchaseForm({
       <div className="w-28">
         <label className="text-xs text-gray-500 mb-1 block">IVA del precio</label>
         <select name="con_iva" value={String(conIva)}
-          onChange={e => setConIva(e.target.value === 'true')}
+          onChange={e => {
+            const iva = e.target.value === 'true';
+            setConIva(iva);
+            if (pctStr) aplicarPct(pctStr, iva);
+          }}
           className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white">
           <option value="false">Neto (s/IVA)</option>
           <option value="true">Incluye IVA</option>
@@ -204,7 +242,7 @@ function PurchaseForm({
         <label className="text-xs text-gray-500 mb-1 block">Precio unit. {conIva ? 'c/IVA' : 's/IVA'}</label>
         <input name="precio_unitario_sin_iva" type="number" required min={0}
           value={precioUnitario > 0 ? precioUnitario : ''}
-          onChange={e => setPrecioUnitario(parseFloat(e.target.value) || 0)}
+          onChange={e => { setPrecioUnitario(parseFloat(e.target.value) || 0); setPctStr(''); }}
           className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
       </div>
 
@@ -247,6 +285,12 @@ function PurchaseForm({
           className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
       </div>
 
+      <div className="w-56">
+        <label className="text-xs text-gray-500 mb-1 block">Comprobante de pago (opcional)</label>
+        <input name="comprobante" type="file" accept="application/pdf,image/*"
+          className="w-full text-xs text-gray-500 file:mr-2 file:rounded-lg file:border-0 file:bg-blue-50 file:px-2 file:py-1.5 file:text-xs file:text-[#1d65c5]" />
+      </div>
+
       <div className="flex gap-2">
         <button type="submit" disabled={isPending}
           className="bg-[#389fe0] hover:bg-[#1d65c5] disabled:opacity-50 text-white px-3 py-2 rounded-xl text-xs font-semibold transition-colors">
@@ -271,6 +315,11 @@ export default function ProjectDetail({
   purchases: initPurchases,
   quoteItems,
   receiptUrls = {},
+  comisionTarjetaPct = COMISION_TARJETA_PCT_DEFAULT,
+  comprobanteUrls = {},
+  stages = [],
+  sugerenciasResp = [],
+  installations = [],
 }: {
   project:    ProjectRow;
   items:      ProjectItem[];
@@ -279,6 +328,11 @@ export default function ProjectDetail({
   purchases:  ProjectPurchase[];
   quoteItems: QuoteItem[];
   receiptUrls?: Record<string, string>;
+  comisionTarjetaPct?: number;
+  comprobanteUrls?: Record<string, string>;
+  stages?: ProjectStage[];
+  sugerenciasResp?: string[];
+  installations?: InstallationInfo[];
 }) {
   const router = useRouter();
   const [tab, setTab]               = useState<Tab>('resumen');
@@ -293,6 +347,11 @@ export default function ProjectDetail({
   const [costConIva, setCostConIva]   = useState(0);
   const [lastCostField, setLastCostField] = useState<'sin_iva' | 'con_iva'>('sin_iva');
   const [showAddPayment, setShowAddPayment] = useState(false);
+  const [invoiceFor, setInvoiceFor]         = useState<string | null>(null);
+  const [editingPayment, setEditingPayment] = useState<ProjectPayment | null>(null);
+  const [anticipoInvoiceFor, setAnticipoInvoiceFor] = useState<string | null>(null);
+  const [paymentError, setPaymentError]     = useState<string | null>(null);
+  const [nuevoMetodo, setNuevoMetodo]       = useState('transferencia');
   const [showGlobalAdd, setShowGlobalAdd]   = useState(false);
   const [addingForItem, setAddingForItem]   = useState<string | null>(null);
   const [expandedItems, setExpandedItems]   = useState<Set<string>>(new Set());
@@ -305,12 +364,19 @@ export default function ProjectDetail({
   const [multiMontos,   setMultiMontos]     = useState<Record<string, string>>({});
   const [multiCantidades, setMultiCantidades] = useState<Record<string, string>>({});
   const [multiSelected, setMultiSelected]   = useState<Record<string, boolean>>({});
+  const [multiConIva,   setMultiConIva]     = useState(false);
+  const [multiRut,      setMultiRut]        = useState('');
+  const [multiPct,      setMultiPct]        = useState<Record<string, string>>({});
+  const [multiError,    setMultiError]      = useState<string | null>(null);
+  const multiPdfRef  = useRef<HTMLInputElement>(null);
+  const multiCompRef = useRef<HTMLInputElement>(null);
   const [editingPurchase, setEditingPurchase] = useState<ProjectPurchase | null>(null);
   const [saved, setSaved] = useState(false);
 
   // Sincronizar estado local cuando el servidor actualiza (router.refresh)
   const _costIds     = initCosts.map(c => c.id).join(',');
-  const _paymentIds  = initPayments.map(p => p.id).join(',');
+  // Incluye los campos editables y la factura: al editar o adjuntar, los IDs no cambian.
+  const _paymentIds  = initPayments.map(p => [p.id, p.monto_clp, p.fecha, p.metodo, p.referencia, p.notas, p.comision_clp, p.factura?.id].join('|')).join(',');
   const _purchaseIds = initPurchases.map(p => p.id).join(',');
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { setCosts(initCosts); },     [_costIds]);
@@ -352,7 +418,16 @@ export default function ProjectDetail({
   );
   const openAnticipos = purchases.filter(p => p.tipo === 'anticipo' && !linkedAnticipoIds.has(p.id));
   const totalComprado  = purchases.filter(countsInCaja).reduce((s, p) => s + purchaseConIva(p), 0); // con IVA
-  const totalCobrado   = payments.reduce((s, p) => s + p.monto_clp, 0);      // c/IVA
+  // El ahorro solo es real al cerrar el proyecto: antes, lo no pagado es saldo pendiente.
+  const proyectoConcluido = project.estado === 'completado';
+  // Factura que salda cada anticipo (para mostrarla en la fila del anticipo)
+  const facturaDeAnticipo = new Map(
+    purchases.filter(p => p.settles_anticipo_id).map(p => [p.settles_anticipo_id as string, p]),
+  );
+  const totalCobrado   = payments.reduce((s, p) => s + p.monto_clp, 0);      // c/IVA, lo recibido en la cuenta
+  const totalComision  = payments.reduce((s, p) => s + (p.comision_clp ?? 0), 0);
+  const totalFacturado = payments.reduce((s, p) => s + (p.factura?.estado === 'anulada' ? 0 : (p.factura?.total_clp ?? 0)), 0);
+  const totalFacturadoNeto = payments.reduce((s, p) => s + (p.factura?.estado === 'anulada' ? 0 : (p.factura?.neto_clp ?? 0)), 0);
   const porCobrar      = revenue - totalCobrado;
   const cobradoPct     = revenue > 0 ? (totalCobrado / revenue) * 100 : 0;
   const compradoPct    = costBase > 0 ? (totalComprado / (costBase * IVA)) * 100 : 0;
@@ -373,6 +448,8 @@ export default function ProjectDetail({
     return s + (conIva ? Math.round(c.monto_clp / 1.19) : c.monto_clp);
   }, 0); // neto
   const compradoSinIva = purchases.filter(countsInCaja).reduce((s, p) => s + purchaseSinIva(p), 0);
+  const avanceTotalBruto = costBase > 0 ? (compradoSinIva / costBase) * 100 : 0;
+  const avanceTotalPct = avanceTotalBruto > 100.5 ? avanceTotalBruto : Math.min(avanceTotalBruto >= 99.5 ? 100 : avanceTotalBruto, 100);
   const profitSinIva   = revenueSinIva - costBaseSinIva - costExtraSinIva;
   const marginSinIvaPct= revenueSinIva > 0 ? (profitSinIva / revenueSinIva) * 100 : 0;
   const cobradoSinIva  = Math.round(totalCobrado / IVA);
@@ -533,9 +610,26 @@ export default function ProjectDetail({
   }
 
   function handleDeletePayment(payment: ProjectPayment) {
+    setPaymentError(null);
     setPayments(prev => prev.filter(p => p.id !== payment.id));
     startPayment(async () => {
-      await deleteProjectPayment(project.id, payment.id);
+      const res = await deleteProjectPayment(project.id, payment.id);
+      if (res?.error) {
+        setPaymentError(res.error);
+        setPayments(prev => [payment, ...prev.filter(p => p.id !== payment.id)]);
+        return;
+      }
+      router.refresh();
+    });
+  }
+
+  function handleRemoveInvoice(payment: ProjectPayment) {
+    if (!payment.factura) return;
+    if (!window.confirm(`¿Quitar la factura N° ${payment.factura.folio}? Se borra de Ventas (y del F29) junto con su PDF. El pago queda registrado.`)) return;
+    setPaymentError(null);
+    startPayment(async () => {
+      const res = await removePaymentInvoice(project.id, payment.id);
+      if (res?.error) { setPaymentError(res.error); return; }
       router.refresh();
     });
   }
@@ -635,142 +729,134 @@ export default function ProjectDetail({
     });
   }
 
+  // ── Factura con varios ítems ──
+  // Costo cotizado del ítem (neto) y lo ya pagado (neto, sin anticipos absorbidos)
+  const costoItemNeto = (item: ProjectItem) => Math.round(item.costo_proveedor_clp * item.quantity);
+  const pagadoItemNeto = (itemId: string) => purchases
+    .filter(p => p.project_item_id === itemId && !p.id.startsWith('temp-') && countsInCaja(p))
+    .reduce((s, p) => s + purchaseSinIva(p), 0);
+  const enModo = (neto: number, iva = multiConIva) => Math.round(iva ? neto * 1.19 : neto);
+
+  // Sugerencia para una línea: sin pagos previos → cantidad cotizada × costo unitario;
+  // con pagos parciales → 1 × saldo pendiente.
+  function sugerencia(item: ProjectItem): { cantidad: string; precio: string } | null {
+    const pagado = pagadoItemNeto(item.id);
+    const pendiente = costoItemNeto(item) - pagado;
+    if (pagado <= 0) return { cantidad: String(item.quantity), precio: String(enModo(item.costo_proveedor_clp)) };
+    if (pendiente > 0) return { cantidad: '1', precio: String(enModo(pendiente)) };
+    return null;
+  }
+
   function toggleSelectItem(itemId: string) {
     const willBeSelected = !multiSelected[itemId];
     setMultiSelected(prev => ({ ...prev, [itemId]: willBeSelected }));
-
-    // Si se selecciona, auto-completar cantidad y monto si no los tiene
-    if (willBeSelected) {
-      const item = items.find(i => i.id === itemId);
-      if (item) {
-        // Auto-completar cantidad con la cantidad cotizada si no tiene
-        if (!multiCantidades[itemId]) {
-          setMultiCantidades(prev => ({ ...prev, [itemId]: String(item.quantity) }));
-        }
-
-        // Auto-completar monto con precio pendiente si no tiene
-        if (!multiMontos[itemId]) {
-          const cantidadComprada = purchases.filter(p => p.project_item_id === itemId && !p.id.startsWith('temp-')).reduce((s, p) => s + (p.cantidad_comprada || 0), 0);
-          const cantidadPendiente = Math.max(0, item.quantity - cantidadComprada);
-          if (cantidadPendiente > 0) {
-            const precioUnitario = item.costo_proveedor_clp;
-            setMultiMontos(prev => ({ ...prev, [itemId]: String(precioUnitario) }));
-          }
-        }
-      }
-    }
+    if (!willBeSelected) return;
+    const item = items.find(i => i.id === itemId);
+    if (!item || multiMontos[itemId]) return;
+    const sug = sugerencia(item) ?? { cantidad: String(item.quantity), precio: String(enModo(item.costo_proveedor_clp)) };
+    setMultiCantidades(prev => ({ ...prev, [itemId]: sug.cantidad }));
+    setMultiMontos(prev => ({ ...prev, [itemId]: sug.precio }));
   }
 
   function toggleSelectAll() {
-    const hasUnselected = items.some(item => !multiSelected[item.id]);
-    if (hasUnselected) {
-      // Seleccionar todos y auto-completar cantidades y montos pendientes
-      const newSelected: Record<string, boolean> = {};
-      const newMontos: Record<string, string> = { ...multiMontos };
-      const newCantidades: Record<string, string> = { ...multiCantidades };
-
-      items.forEach(item => {
-        newSelected[item.id] = true;
-
-        // Auto-completar cantidad pendiente si no tiene
-        if (!newCantidades[item.id]) {
-          const cantidadComprada = purchases.filter(p => p.project_item_id === item.id && !p.id.startsWith('temp-')).reduce((s, p) => s + (p.cantidad_comprada || 0), 0);
-          const cantidadPendiente = Math.max(0, item.quantity - cantidadComprada);
-          if (cantidadPendiente > 0) {
-            newCantidades[item.id] = String(cantidadPendiente);
-          } else {
-            newCantidades[item.id] = String(item.quantity);
-          }
-        }
-
-        // Auto-completar precio unitario si no tiene
-        if (!newMontos[item.id]) {
-          const precioUnitario = item.costo_proveedor_clp;
-          newMontos[item.id] = String(precioUnitario);
-        }
-      });
-
-      setMultiSelected(newSelected);
-      setMultiMontos(newMontos);
-      setMultiCantidades(newCantidades);
-    } else {
-      // Deseleccionar todos
-      setMultiSelected({});
-    }
+    if (!items.some(item => !multiSelected[item.id])) { setMultiSelected({}); return; }
+    const newSelected: Record<string, boolean> = {};
+    const newMontos = { ...multiMontos };
+    const newCantidades = { ...multiCantidades };
+    items.forEach(item => {
+      newSelected[item.id] = true;
+      if (!newMontos[item.id]) {
+        const sug = sugerencia(item) ?? { cantidad: String(item.quantity), precio: String(enModo(item.costo_proveedor_clp)) };
+        newCantidades[item.id] = sug.cantidad;
+        newMontos[item.id] = sug.precio;
+      }
+    });
+    setMultiSelected(newSelected);
+    setMultiMontos(newMontos);
+    setMultiCantidades(newCantidades);
   }
 
   function selectItemsWithPendingAmount() {
     const newSelected: Record<string, boolean> = {};
     const newMontos: Record<string, string> = {};
     const newCantidades: Record<string, string> = {};
-
     items.forEach(item => {
-      const cantidadComprada = purchases.filter(p => p.project_item_id === item.id && !p.id.startsWith('temp-')).reduce((s, p) => s + (p.cantidad_comprada || 0), 0);
-      const cantidadPendiente = Math.max(0, item.quantity - cantidadComprada);
-
-      if (cantidadPendiente > 0) {
-        newSelected[item.id] = true;
-        newCantidades[item.id] = String(cantidadPendiente);
-        newMontos[item.id] = String(item.costo_proveedor_clp);
-      }
+      const sug = sugerencia(item);
+      if (!sug) return;
+      newSelected[item.id] = true;
+      newCantidades[item.id] = sug.cantidad;
+      newMontos[item.id] = sug.precio;
     });
-
     setMultiSelected(newSelected);
     setMultiMontos(newMontos);
     setMultiCantidades(newCantidades);
+    setMultiPct({});
+  }
+
+  // % del costo cotizado del ítem → 1 × monto
+  function aplicarPctMulti(item: ProjectItem, raw: string) {
+    setMultiPct(prev => ({ ...prev, [item.id]: raw }));
+    const pct = parseFloat(raw.replace(',', '.'));
+    if (isNaN(pct)) return;
+    setMultiCantidades(prev => ({ ...prev, [item.id]: '1' }));
+    setMultiMontos(prev => ({ ...prev, [item.id]: String(enModo(costoItemNeto(item) * pct / 100)) }));
+  }
+
+  // Cambiar neto ↔ con IVA convierte los precios ya escritos
+  function cambiarIvaMulti(iva: boolean) {
+    if (iva === multiConIva) return;
+    setMultiConIva(iva);
+    setMultiMontos(prev => Object.fromEntries(Object.entries(prev).map(([k, v]) => {
+      const n = parseInt(v.replace(/\D/g, ''), 10);
+      if (!n) return [k, v];
+      return [k, String(Math.round(iva ? n * 1.19 : n / 1.19))];
+    })));
+  }
+
+  function cerrarMulti() {
+    setShowMultiForm(false);
+    setMultiSelected({});
+    setMultiMontos({});
+    setMultiCantidades({});
+    setMultiPct({});
+    setMultiError(null);
   }
 
   function handleAddMultiPurchase() {
     const lines = items
       .filter(item => multiSelected[item.id])
-      .map(item => {
-        const cantidad = parseFloat(multiCantidades[item.id] ?? '1') || 1;
-        const precioUnitario = parseInt((multiMontos[item.id] ?? '').replace(/\D/g, ''), 10) || 0;
-        const montoTotal = cantidad * precioUnitario;
-
-        return {
-          project_item_id:         item.id,
-          tipo:                    multiTipo,
-          proveedor:               multiProv.trim() || null,
-          folio:                   multiFolio.trim() || null,
-          cantidad_comprada:       cantidad,
-          precio_unitario_sin_iva: precioUnitario,
-          monto_clp:               montoTotal,
-          con_iva:                 false, // compra masiva usa costos netos del catálogo
-          fecha:                   multiFecha,
-          notas:                   null as string | null,
-        };
-      })
-      .filter(line => line.cantidad_comprada > 0 && line.precio_unitario_sin_iva > 0);
-
+      .map(item => ({
+        project_item_id:   item.id,
+        cantidad_comprada: parseFloat(multiCantidades[item.id] ?? '1') || 0,
+        precio_unitario:   parseInt((multiMontos[item.id] ?? '').replace(/\D/g, ''), 10) || 0,
+      }))
+      .filter(l => l.cantidad_comprada > 0 && l.precio_unitario > 0);
     if (!lines.length) return;
 
-    const optimistic: ProjectPurchase[] = lines.map((l, i) => ({
-      id:         `temp-${Date.now()}-${i}`,
-      project_id: project.id,
-      ...l,
-      costo_referencia_sin_iva: null, // Campo obligatorio agregado
-      created_at: new Date().toISOString(),
-      settles_anticipo_id: null,
-      absorbs_anticipo: false,
-    }));
+    const fd = new FormData();
+    fd.append('lines', JSON.stringify(lines));
+    fd.append('tipo', multiTipo);
+    fd.append('proveedor', multiProv);
+    fd.append('rut', multiRut);
+    fd.append('folio', multiFolio);
+    fd.append('fecha', multiFecha);
+    fd.append('con_iva', String(multiConIva));
+    const pdf = multiPdfRef.current?.files?.[0];
+    if (pdf && multiTipo === 'factura') fd.append('factura_pdf', pdf);
+    const comp = multiCompRef.current?.files?.[0];
+    if (comp) fd.append('comprobante', comp);
 
-    setPurchases(prev => [...optimistic, ...prev]);
-    setShowMultiForm(false);
-    setMultiMontos({});
-    setMultiCantidades({});
-    setMultiSelected({});
-    setMultiProv('');
-    setMultiFolio('');
-    setMultiFecha(new Date().toISOString().slice(0, 10));
-
+    setMultiError(null);
     startPurchase(async () => {
-      const res = await addProjectPurchaseBulk(project.id, lines);
-      if (res?.error) {
-        setPurchases(prev => prev.filter(p => !optimistic.find(o => o.id === p.id)));
-        setPurchaseError(res.error);
-        return;
-      }
+      const res = await addMultiPurchaseInvoice(project.id, fd);
+      if (res?.error) { setMultiError(res.error); return; }
+      cerrarMulti();
+      setMultiProv('');
+      setMultiRut('');
+      setMultiFolio('');
+      setMultiConIva(false);
+      setMultiFecha(new Date().toISOString().slice(0, 10));
+      setExpandedItems(prev => new Set([...prev, ...lines.map(l => l.project_item_id)]));
       router.refresh();
     });
   }
@@ -792,7 +878,8 @@ export default function ProjectDetail({
     { id: 'items',      label: `Ítems (${items.length})` },
     { id: 'compras',    label: `Compras (${purchases.length})` },
     { id: 'costos',     label: `Costos adicionales (${costs.length})` },
-    { id: 'pagos',      label: `Pagos (${payments.length})` },
+    { id: 'pagos',      label: `Pagos recibidos (${payments.length})` },
+    { id: 'gantt',      label: `Carta Gantt${stages.length ? ` (${stages.length})` : ''}` },
     { id: 'cuenta',     label: 'Cuenta corriente' },
     { id: 'cotizacion', label: 'Cotización original' },
   ];
@@ -888,6 +975,47 @@ export default function ProjectDetail({
       <div className="max-w-screen-2xl mx-auto px-4 sm:px-6 py-6">
 
         {/* ═══ RESUMEN ══════════════════════════════════════════════════════ */}
+        {tab === 'resumen' && (() => {
+          const sched = project.fecha_inicio ? scheduleStages(stages, project.fecha_inicio) : [];
+          const { subEstado, atrasoMax, avance } = subEstadoProyecto(sched, { estadoProyecto: project.estado, fechaTermino: project.fecha_termino });
+          const finPlan = finPlanificado(sched);
+          const info = SUB_ESTADO_INFO[subEstado];
+          return (
+            <div className="bg-white rounded-2xl border border-gray-100 p-5 mb-4 flex flex-col gap-3">
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Planificación</p>
+                <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${info.cls}`}>{info.dot} {info.label}</span>
+                {atrasoMax > 0 && <span className="text-xs text-red-600">Atraso máx. {atrasoMax} día{atrasoMax === 1 ? '' : 's'} hábil{atrasoMax === 1 ? '' : 'es'}</span>}
+                <button type="button" onClick={() => setTab('gantt')}
+                  className="ml-auto text-xs font-semibold text-white bg-[#389fe0] hover:bg-[#1d65c5] px-3 py-2 rounded-xl transition-colors">
+                  📊 {stages.length ? 'Ver carta Gantt' : 'Crear carta Gantt'}
+                </button>
+              </div>
+              {stages.length > 0 && project.fecha_inicio ? (
+                <>
+                  <div className="h-2 rounded-full bg-gray-100 overflow-hidden">
+                    <div className="h-full bg-[#389fe0]" style={{ width: `${avance}%` }} />
+                  </div>
+                  <p className="text-xs text-gray-500">
+                    Avance <b className="text-gray-800">{avance}%</b> · {stages.length} etapa{stages.length === 1 ? '' : 's'}
+                    {finPlan && <> · fin según etapas <b className="text-gray-800">{new Date(finPlan + 'T12:00:00').toLocaleDateString('es-CL')}</b></>}
+                    {finPlan && project.fecha_termino && finPlan > project.fecha_termino && <span className="text-red-600"> (después de la fecha de término)</span>}
+                  </p>
+                </>
+              ) : (
+                <p className="text-xs text-gray-400">
+                  {project.fecha_inicio ? 'Aún no hay etapas.' : 'Define la fecha de inicio y término abajo para planificar.'}
+                </p>
+              )}
+            </div>
+          );
+        })()}
+
+        {tab === 'resumen' && (
+          <InstallationCard projectId={project.id} clientId={project.client_id}
+            installationId={project.installation_id} installations={installations} />
+        )}
+
         {tab === 'resumen' && (
           <div className="bg-white rounded-2xl border border-gray-100 p-6">
             <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-4">Datos del proyecto</p>
@@ -997,6 +1125,7 @@ export default function ProjectDetail({
         {/* ═══ COMPRAS ══════════════════════════════════════════════════════ */}
         {tab === 'compras' && (
           <div className="flex flex-col gap-4">
+            <PendingInvoicesPanel projectId={project.id} purchases={purchases} items={items} comprobanteUrls={comprobanteUrls} />
             <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden">
               <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
                 <div className="flex items-center gap-3">
@@ -1020,6 +1149,8 @@ export default function ProjectDetail({
                       setMultiSelected({});
                       setMultiMontos({});
                       setMultiCantidades({});
+                      setMultiPct({});
+                      setMultiError(null);
                     }}
                     className="text-xs text-[#389fe0] hover:underline font-medium">
                     + Factura con varios ítems
@@ -1064,7 +1195,7 @@ export default function ProjectDetail({
                       <th className="text-right px-4 py-2 font-medium">Costo cotizado</th>
                       <th className="text-right px-4 py-2 font-medium">Monto comprado</th>
                       <th className="text-right px-4 py-2 font-medium">Diferencia precio</th>
-                      <th className="text-right px-4 py-2 font-medium">Avance físico</th>
+                      <th className="text-right px-4 py-2 font-medium" title="Pagado neto ÷ costo cotizado neto del ítem">Avance de pago</th>
                       <th className="px-4 py-2"></th>
                     </tr>
                   </thead>
@@ -1072,18 +1203,25 @@ export default function ProjectDetail({
                     {items.map(item => {
                       const itemPurchases = purchases.filter(p => p.project_item_id === item.id);
 
-                      // Cálculos por CANTIDAD (avance físico)
                       const cantidadCotizada = item.quantity;
                       const cantidadComprada = itemPurchases.reduce((s, p) => s + (p.cantidad_comprada || 0), 0);
-                      const avancePct = cantidadCotizada > 0 ? Math.min((cantidadComprada / cantidadCotizada) * 100, 100) : 0;
 
-                      // Cálculos por MONTO (performance financiero) — todo en neto para comparar contra costo cotizado
+                      // Cálculos por MONTO — todo en neto para comparar contra costo cotizado.
+                      // countsInCaja: un anticipo absorbido por su factura no se cuenta dos veces.
                       const costoCotizado = item.costo_proveedor_clp * item.quantity;
                       const montoComprado = itemPurchases.filter(countsInCaja).reduce((s, p) => s + purchaseSinIva(p), 0);
                       const diferenciaMonto = montoComprado - costoCotizado;
 
+                      // Avance de pago: monto pagado ÷ costo cotizado. Sin costo cotizado
+                      // no hay contra qué comparar → se cae al conteo de unidades.
+                      const avanceBruto = costoCotizado > 0
+                        ? (montoComprado / costoCotizado) * 100
+                        : cantidadCotizada > 0 ? (cantidadComprada / cantidadCotizada) * 100 : 0;
+                      // Tolerancia de 0,5% por redondeos del IVA al registrar con IVA incluido
+                      const overrun = avanceBruto > 100.5;
+                      const avancePct = overrun ? avanceBruto : Math.min(avanceBruto >= 99.5 ? 100 : avanceBruto, 100);
+
                       const isExpanded = expandedItems.has(item.id);
-                      const overrun = cantidadComprada > cantidadCotizada;
 
                       return (
                         <Fragment key={item.id}>
@@ -1103,11 +1241,15 @@ export default function ProjectDetail({
                             <td className="px-4 py-3 text-right text-gray-500">{costoCotizado > 0 ? clp(costoCotizado) : '—'}</td>
                             <td className="px-4 py-3 text-right font-medium text-gray-700">{clp(montoComprado)}</td>
                             <td className={`px-4 py-3 text-right font-medium ${
-                              diferenciaMonto > 0 ? 'text-red-600' : diferenciaMonto < 0 ? 'text-green-600' : 'text-gray-500'
+                              diferenciaMonto > 0 ? 'text-red-600'
+                                : diferenciaMonto < 0 ? (proyectoConcluido ? 'text-green-600' : 'text-gray-400 text-xs')
+                                : 'text-gray-500'
                             }`}>
                               {diferenciaMonto > 0
                                 ? `+${clp(diferenciaMonto)} exceso`
-                                : diferenciaMonto < 0 ? `-${clp(Math.abs(diferenciaMonto))} ahorro` : '—'}
+                                : diferenciaMonto < 0
+                                  ? (proyectoConcluido ? `-${clp(Math.abs(diferenciaMonto))} ahorro` : `${clp(Math.abs(diferenciaMonto))} por pagar`)
+                                  : '—'}
                             </td>
                             <td className="px-4 py-3 text-right">
                               <AvanceBadge pct={avancePct} overrun={overrun} />
@@ -1137,7 +1279,8 @@ export default function ProjectDetail({
                               )}
 
                               {itemPurchases.map(purchase => (
-                                editingPurchase?.id === purchase.id ? (
+                                <Fragment key={purchase.id}>
+                                {editingPurchase?.id === purchase.id ? (
                                   <PurchaseEditForm
                                     key={purchase.id}
                                     purchase={purchase}
@@ -1164,6 +1307,23 @@ export default function ProjectDetail({
                                     {purchase.folio && (
                                       <span className="font-mono text-gray-400 mr-2">#{purchase.folio}</span>
                                     )}
+                                    {purchase.tipo === 'anticipo' && facturaDeAnticipo.get(purchase.id) && (
+                                      <span className="inline-block px-1.5 py-0.5 rounded text-xs font-medium mr-2 bg-green-50 text-green-700">
+                                        Facturado #{facturaDeAnticipo.get(purchase.id)?.folio}
+                                      </span>
+                                    )}
+                                    {purchase.grupo_id && (
+                                      <span className="inline-block px-1.5 py-0.5 rounded text-xs mr-2 bg-blue-50 text-blue-600"
+                                        title="Parte de una compra con varios ítems: factura y comprobante se comparten">
+                                        🔗 {purchases.filter(x => x.grupo_id === purchase.grupo_id).length} ítems
+                                      </span>
+                                    )}
+                                    {purchase.tipo === 'factura' && !purchase.folio && (
+                                      <span className="inline-block px-1.5 py-0.5 rounded text-xs mr-2 bg-amber-50 text-amber-700">factura pendiente</span>
+                                    )}
+                                    {purchase.tipo === 'factura' && purchase.settles_anticipo_id && (
+                                      <span className="inline-block px-1.5 py-0.5 rounded text-xs mr-2 bg-gray-100 text-gray-500">salda anticipo</span>
+                                    )}
                                     {purchase.notas && (
                                       <span className="text-gray-400 italic">{purchase.notas}</span>
                                     )}
@@ -1178,9 +1338,21 @@ export default function ProjectDetail({
                                   <td></td>
                                   <td className="px-4 py-2.5 text-right" onClick={e => e.stopPropagation()}>
                                     <div className="flex gap-3 justify-end items-center">
+                                      {!purchase.id.startsWith('temp-') && (
+                                        <ComprobanteButton projectId={project.id} purchaseId={purchase.id}
+                                          url={comprobanteUrls[purchase.id] ?? null} onChange={() => router.refresh()} />
+                                      )}
                                       {receiptUrls[purchase.id] && (
                                         <a href={receiptUrls[purchase.id]} target="_blank" rel="noopener noreferrer"
-                                          className="text-xs text-gray-400 hover:text-[#389fe0]" title="Ver boleta">📎</a>
+                                          className="text-xs text-gray-400 hover:text-[#389fe0]" title="Ver factura / boleta">📎</a>
+                                      )}
+                                      {purchase.tipo === 'anticipo' && !facturaDeAnticipo.has(purchase.id) && !purchase.id.startsWith('temp-') && (
+                                        <button
+                                          onClick={() => setAnticipoInvoiceFor(anticipoInvoiceFor === purchase.id ? null : purchase.id)}
+                                          className="text-xs text-[#389fe0] hover:underline font-medium"
+                                        >
+                                          + Adjuntar factura
+                                        </button>
                                       )}
                                       <button
                                         onClick={() => setEditingPurchase(purchase)}
@@ -1197,7 +1369,20 @@ export default function ProjectDetail({
                                     </div>
                                   </td>
                                 </tr>
-                                )
+                                )}
+                                {anticipoInvoiceFor === purchase.id && (
+                                  <tr className="bg-blue-50/30 border-b border-blue-100">
+                                    <td colSpan={6} className="px-10 py-4">
+                                      <AnticipoInvoiceForm
+                                        projectId={project.id}
+                                        anticipo={purchase}
+                                        onCancel={() => setAnticipoInvoiceFor(null)}
+                                        onDone={() => { setAnticipoInvoiceFor(null); router.refresh(); }}
+                                      />
+                                    </td>
+                                  </tr>
+                                )}
+                                </Fragment>
                               ))}
 
                               {addingForItem === item.id && (
@@ -1226,14 +1411,20 @@ export default function ProjectDetail({
                       <td className="px-4 py-3 text-right font-semibold text-gray-500">{clp(costBase)}</td>
                       <td className="px-4 py-3 text-right font-bold text-gray-900">{clp(compradoSinIva)}</td>
                       <td className={`px-4 py-3 text-right font-bold ${
-                        compradoSinIva - costBase > 0 ? 'text-red-600' : compradoSinIva - costBase < 0 ? 'text-green-600' : 'text-gray-500'
+                        compradoSinIva - costBase > 0 ? 'text-red-600'
+                          : compradoSinIva - costBase < 0 ? (proyectoConcluido ? 'text-green-600' : 'text-gray-400 text-xs font-medium')
+                          : 'text-gray-500'
                       }`}>
                         {compradoSinIva - costBase > 0
                           ? `+${clp(compradoSinIva - costBase)} exceso`
-                          : compradoSinIva - costBase < 0 ? `-${clp(Math.abs(compradoSinIva - costBase))} ahorro` : '—'}
+                          : compradoSinIva - costBase < 0
+                            ? (proyectoConcluido ? `-${clp(Math.abs(compradoSinIva - costBase))} ahorro` : `${clp(Math.abs(compradoSinIva - costBase))} por pagar`)
+                            : '—'}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <span className="text-xs font-medium text-gray-500">Promedio por cantidad</span>
+                        {costBase > 0
+                          ? <AvanceBadge pct={avanceTotalPct} overrun={avanceTotalBruto > 100.5} />
+                          : <span className="text-xs text-gray-400">—</span>}
                       </td>
                       <td></td>
                     </tr>
@@ -1297,9 +1488,13 @@ export default function ProjectDetail({
                           <td className="px-4 py-3 text-right font-semibold text-gray-800">{clp(purchase.monto_clp)}</td>
                           <td className="px-4 py-3 text-right">
                             <div className="flex gap-3 justify-end items-center">
+                              {!purchase.id.startsWith('temp-') && (
+                                <ComprobanteButton projectId={project.id} purchaseId={purchase.id}
+                                  url={comprobanteUrls[purchase.id] ?? null} onChange={() => router.refresh()} />
+                              )}
                               {receiptUrls[purchase.id] && (
                                 <a href={receiptUrls[purchase.id]} target="_blank" rel="noopener noreferrer"
-                                  className="text-xs text-gray-400 hover:text-[#389fe0]" title="Ver boleta">📎</a>
+                                  className="text-xs text-gray-400 hover:text-[#389fe0]" title="Ver factura / boleta">📎</a>
                               )}
                               <button onClick={() => setEditingPurchase(purchase)}
                                 className="text-xs text-[#389fe0] hover:underline">Editar</button>
@@ -1335,12 +1530,7 @@ export default function ProjectDetail({
           return (
             <div
               className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-sm"
-              onClick={() => {
-                setShowMultiForm(false);
-                setMultiSelected({});
-                setMultiMontos({});
-                setMultiCantidades({});
-              }}
+              onClick={cerrarMulti}
             >
               <div
                 className="bg-white rounded-2xl shadow-2xl w-full max-w-7xl mx-4 max-h-[90vh] flex flex-col"
@@ -1349,12 +1539,7 @@ export default function ProjectDetail({
                 {/* Header */}
                 <div className="flex items-center justify-between px-5 py-3 border-b border-gray-100 shrink-0">
                   <p className="text-sm font-semibold text-gray-900">Registrar factura con varios ítems</p>
-                  <button onClick={() => {
-                    setShowMultiForm(false);
-                    setMultiSelected({});
-                    setMultiMontos({});
-                    setMultiCantidades({});
-                  }} className="text-gray-400 hover:text-gray-600 text-xl leading-none">×</button>
+                  <button onClick={cerrarMulti} className="text-gray-400 hover:text-gray-600 text-xl leading-none">×</button>
                 </div>
 
                 {/* Datos de la factura */}
@@ -1382,6 +1567,36 @@ export default function ProjectDetail({
                     <input type="date" value={multiFecha} onChange={e => setMultiFecha(e.target.value)}
                       className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
                   </div>
+                  <div>
+                    <label className="text-xs text-gray-500 mb-1 block">RUT proveedor (opcional)</label>
+                    <input value={multiRut} onChange={e => setMultiRut(e.target.value)} placeholder="76.123.456-7"
+                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
+                  </div>
+                  <div>
+                    <label className="text-xs text-gray-500 mb-1 block">Precios ingresados</label>
+                    <select value={String(multiConIva)} onChange={e => cambiarIvaMulti(e.target.value === 'true')}
+                      className="w-full border border-gray-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white">
+                      <option value="false">Netos (s/IVA)</option>
+                      <option value="true">Incluyen IVA</option>
+                    </select>
+                  </div>
+                  {multiTipo === 'factura' && (
+                    <div>
+                      <label className="text-xs text-gray-500 mb-1 block">PDF de la factura (opcional)</label>
+                      <input ref={multiPdfRef} type="file" accept="application/pdf,image/*"
+                        className="w-full text-xs text-gray-500 file:mr-2 file:rounded-lg file:border-0 file:bg-blue-50 file:px-2 file:py-1.5 file:text-xs file:text-[#1d65c5]" />
+                    </div>
+                  )}
+                  <div>
+                    <label className="text-xs text-gray-500 mb-1 block">Comprobante de pago (opcional)</label>
+                    <input ref={multiCompRef} type="file" accept="application/pdf,image/*"
+                      className="w-full text-xs text-gray-500 file:mr-2 file:rounded-lg file:border-0 file:bg-blue-50 file:px-2 file:py-1.5 file:text-xs file:text-[#1d65c5]" />
+                  </div>
+                  {multiTipo === 'factura' && (
+                    <p className="col-span-2 text-[11px] text-gray-400">
+                      Con N° de factura, queda registrada también en Facturas → Compras (una sola vez, por el total).
+                    </p>
+                  )}
                 </div>
 
                 {/* Tabla de ítems */}
@@ -1419,16 +1634,17 @@ export default function ProjectDetail({
                         <th className="text-center px-2 py-2.5 font-medium w-16">Cant. cot.</th>
                         <th className="text-right px-2 py-2.5 font-medium w-24">Costo unit.</th>
                         <th className="text-right px-2 py-2.5 font-medium w-28">Total cotizado</th>
-                        <th className="text-right px-2 py-2.5 font-medium w-28">Total comprado</th>
+                        <th className="text-right px-2 py-2.5 font-medium w-28">Pagado (neto)</th>
+                        <th className="text-center px-2 py-2.5 font-medium w-16" title="% del costo cotizado del ítem">%</th>
                         <th className="text-center px-2 py-2.5 font-medium w-20">Cant.</th>
-                        <th className="text-right px-2 py-2.5 font-medium w-28">Precio unit.</th>
+                        <th className="text-right px-2 py-2.5 font-medium w-28">Precio unit. {multiConIva ? 'c/IVA' : 'neto'}</th>
                         <th className="text-right px-3 py-2.5 font-medium w-28">Total línea</th>
                       </tr>
                     </thead>
                     <tbody>
                       {items.map(item => {
                         const cotizadoSinIva  = item.costo_proveedor_clp * item.quantity;
-                        const compradoSinIva  = purchases.filter(p => p.project_item_id === item.id && !p.id.startsWith('temp-')).reduce((s, p) => s + p.monto_clp, 0);
+                        const compradoSinIva  = pagadoItemNeto(item.id);
                         const pendiente = Math.max(0, cotizadoSinIva - compradoSinIva);
                         const rawVal    = multiMontos[item.id] ?? '';
                         const numVal    = parseInt(rawVal.replace(/\D/g, ''), 10) || 0;
@@ -1437,6 +1653,8 @@ export default function ProjectDetail({
                         const cantidad = parseFloat(multiCantidades[item.id] ?? '1') || 1;
                         const precioUnitario = parseInt((multiMontos[item.id] ?? '').replace(/\D/g, ''), 10) || 0;
                         const totalLinea = cantidad * precioUnitario;
+                        const lineaNeto = multiConIva ? totalLinea / 1.19 : totalLinea;
+                        const pctLinea = cotizadoSinIva > 0 ? (lineaNeto / cotizadoSinIva) * 100 : 0;
 
                         return (
                           <tr key={item.id} className={`border-b border-gray-50 hover:bg-gray-50/40 ${isSelected ? 'bg-blue-50/30' : ''}`}>
@@ -1452,14 +1670,32 @@ export default function ProjectDetail({
                             <td className="px-2 py-3 text-center text-blue-600 font-medium text-xs">{item.quantity}</td>
                             <td className="px-2 py-3 text-right text-blue-600 font-medium text-xs">{clp(item.costo_proveedor_clp)}</td>
                             <td className="px-2 py-3 text-right text-gray-400 text-xs">{cotizadoSinIva > 0 ? clp(cotizadoSinIva) : '—'}</td>
-                            <td className="px-2 py-3 text-right text-gray-500 text-xs">{clp(compradoSinIva)}</td>
+                            <td className="px-2 py-3 text-right text-gray-500 text-xs">
+                              {clp(compradoSinIva)}
+                              {cotizadoSinIva > 0 && compradoSinIva > 0 && (
+                                <span className="block text-[10px] text-gray-400">{Math.round(compradoSinIva / cotizadoSinIva * 100)}%</span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2.5 text-center">
+                              <input
+                                type="text" inputMode="decimal"
+                                value={multiPct[item.id] ?? (isSelected && totalLinea > 0 && cotizadoSinIva > 0 ? pctLinea.toFixed(1).replace('.', ',') : '')}
+                                onChange={e => aplicarPctMulti(item, e.target.value)}
+                                onFocus={e => e.target.select()}
+                                disabled={!isSelected || cotizadoSinIva <= 0}
+                                placeholder="%"
+                                className={`w-full text-center border border-gray-200 rounded-lg px-1 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[#389fe0] tabular-nums ${
+                                  !isSelected ? 'bg-gray-100 text-gray-400' : ''
+                                }`}
+                              />
+                            </td>
                             <td className="px-2 py-2.5 text-center">
                               <input
                                 type="number"
                                 step="0.01"
                                 min="0"
                                 value={multiCantidades[item.id] ?? ''}
-                                onChange={e => setMultiCantidades(prev => ({ ...prev, [item.id]: e.target.value }))}
+                                onChange={e => { setMultiCantidades(prev => ({ ...prev, [item.id]: e.target.value })); setMultiPct(prev => { const n = { ...prev }; delete n[item.id]; return n; }); }}
                                 disabled={!isSelected}
                                 className={`w-full text-center border border-gray-200 rounded-lg px-1 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[#389fe0] ${
                                   !isSelected ? 'bg-gray-100 text-gray-400' : ''
@@ -1472,18 +1708,18 @@ export default function ProjectDetail({
                                 {pendiente > 0 && isSelected && (
                                   <button
                                     type="button"
-                                    onClick={() => setMultiMontos(prev => ({ ...prev, [item.id]: String(item.costo_proveedor_clp) }))}
+                                    onClick={() => { setMultiCantidades(prev => ({ ...prev, [item.id]: '1' })); setMultiMontos(prev => ({ ...prev, [item.id]: String(enModo(pendiente)) })); setMultiPct(prev => { const n = { ...prev }; delete n[item.id]; return n; }); }}
                                     className="text-[9px] text-gray-400 hover:text-[#389fe0] whitespace-nowrap self-end"
-                                    title={`Precio cotizado: ${clp(item.costo_proveedor_clp)}`}
+                                    title={`Saldo pendiente: ${clp(enModo(pendiente))}`}
                                   >
-                                    ↑ cotizado
+                                    ↑ saldo
                                   </button>
                                 )}
                                 <input
                                   type="text" inputMode="numeric"
                                   value={numVal > 0 ? new Intl.NumberFormat('es-CL').format(numVal) : rawVal}
-                                  placeholder={clp(item.costo_proveedor_clp)}
-                                  onChange={e => setMultiMontos(prev => ({ ...prev, [item.id]: e.target.value.replace(/\./g, '') }))}
+                                  placeholder={clp(enModo(item.costo_proveedor_clp))}
+                                  onChange={e => { setMultiMontos(prev => ({ ...prev, [item.id]: e.target.value.replace(/\./g, '') })); setMultiPct(prev => { const n = { ...prev }; delete n[item.id]; return n; }); }}
                                   disabled={!isSelected}
                                   className={`w-full text-right border border-gray-200 rounded-lg px-1 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-[#389fe0] tabular-nums ${
                                     !isSelected ? 'bg-gray-100 text-gray-400' : ''
@@ -1501,23 +1737,34 @@ export default function ProjectDetail({
                       })}
                     </tbody>
                     <tfoot>
-                      <tr className="border-t-2 border-gray-200 bg-gray-50">
-                        <td className="px-2 py-3"></td>
-                        <td colSpan={7} className="px-3 py-3 text-sm font-semibold text-gray-700">Total a registrar</td>
-                        <td className="px-3 py-3 text-right text-sm font-bold text-[#1d65c5] tabular-nums">{clp(totalMulti)}</td>
-                      </tr>
+                      {(() => {
+                        const neto = multiConIva ? Math.round(totalMulti / 1.19) : totalMulti;
+                        const total = multiConIva ? totalMulti : neto + Math.round(neto * 0.19);
+                        return (
+                          <>
+                            <tr className="border-t-2 border-gray-200 bg-gray-50 text-xs text-gray-500">
+                              <td className="px-2 py-2"></td>
+                              <td colSpan={8} className="px-3 py-2">Neto · IVA 19%</td>
+                              <td className="px-3 py-2 text-right tabular-nums whitespace-nowrap">{clp(neto)} · {clp(total - neto)}</td>
+                            </tr>
+                            <tr className="bg-gray-50">
+                              <td className="px-2 py-3"></td>
+                              <td colSpan={8} className="px-3 py-3 text-sm font-semibold text-gray-700">Total {multiTipo === 'factura' ? 'factura' : 'anticipo'} (c/IVA)</td>
+                              <td className="px-3 py-3 text-right text-sm font-bold text-[#1d65c5] tabular-nums">{clp(total)}</td>
+                            </tr>
+                          </>
+                        );
+                      })()}
                     </tfoot>
                   </table></div>
                 </div>
 
+                {multiError && (
+                  <p className="px-5 py-2 text-xs text-red-600 bg-red-50 border-t border-red-100">{multiError}</p>
+                )}
                 {/* Footer */}
                 <div className="px-5 py-3 border-t border-gray-100 flex gap-3 shrink-0">
-                  <button onClick={() => {
-                    setShowMultiForm(false);
-                    setMultiSelected({});
-                    setMultiMontos({});
-                    setMultiCantidades({});
-                  }}
+                  <button onClick={cerrarMulti}
                     className="flex-1 border border-gray-200 text-gray-600 hover:bg-gray-50 px-4 py-2.5 rounded-xl text-sm transition-colors">
                     Cancelar
                   </button>
@@ -1693,6 +1940,17 @@ export default function ProjectDetail({
           </div>
         )}
 
+        {tab === 'gantt' && (
+          <GanttTab
+            projectId={project.id}
+            fechaInicio={project.fecha_inicio}
+            fechaTermino={project.fecha_termino}
+            estadoProyecto={project.estado}
+            stages={stages}
+            sugerenciasResp={sugerenciasResp}
+          />
+        )}
+
         {/* ═══ PAGOS ════════════════════════════════════════════════════════ */}
         {tab === 'pagos' && (
           <div className="flex flex-col gap-4">
@@ -1707,7 +1965,9 @@ export default function ProjectDetail({
                 <form onSubmit={handleAddPayment} className="px-5 py-4 border-b border-gray-100 bg-blue-50/30 flex flex-col gap-3">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="text-xs text-gray-500 mb-1 block">Monto (CLP)</label>
+                      <label className="text-xs text-gray-500 mb-1 block">
+                        {nuevoMetodo === 'credito' || nuevoMetodo === 'debito' ? 'Monto depositado por Transbank (CLP)' : 'Monto recibido (CLP)'}
+                      </label>
                       <input name="monto_clp" type="number" required placeholder="0"
                         className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
                     </div>
@@ -1719,7 +1979,7 @@ export default function ProjectDetail({
                     </div>
                     <div>
                       <label className="text-xs text-gray-500 mb-1 block">Método</label>
-                      <select name="metodo"
+                      <select name="metodo" value={nuevoMetodo} onChange={e => setNuevoMetodo(e.target.value)}
                         className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white">
                         {Object.entries(METODO_LABELS).map(([val, label]) => (
                           <option key={val} value={val}>{label}</option>
@@ -1750,47 +2010,125 @@ export default function ProjectDetail({
                 </form>
               )}
 
+              {paymentError && (
+                <p className="px-5 py-2 text-xs text-red-600 bg-red-50 border-b border-red-100">{paymentError}</p>
+              )}
+
               {payments.length === 0 ? (
                 <p className="text-sm text-gray-400 text-center py-10">Sin pagos registrados.</p>
               ) : (
-                <div className="overflow-x-auto"><table className="w-full text-sm min-w-[620px]">
+                <div className="overflow-x-auto"><table className="w-full text-sm min-w-[760px]">
                   <thead>
                     <tr className="bg-gray-50 border-b border-gray-100 text-xs text-gray-500">
                       <th className="text-left px-4 py-2 font-medium">Fecha</th>
                       <th className="text-left px-4 py-2 font-medium">Método</th>
-                      <th className="text-left px-4 py-2 font-medium">Referencia</th>
-                      <th className="text-left px-4 py-2 font-medium">Notas</th>
-                      <th className="text-right px-4 py-2 font-medium">Monto</th>
+                      <th className="text-left px-4 py-2 font-medium">Referencia / notas</th>
+                      <th className="text-left px-4 py-2 font-medium">Factura</th>
+                      <th className="text-right px-4 py-2 font-medium">Comisión</th>
+                      <th className="text-right px-4 py-2 font-medium">Recibido</th>
                       <th className="px-4 py-2"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {payments.map(payment => (
-                      <tr key={payment.id} className="border-b border-gray-50 hover:bg-gray-50/50">
-                        <td className="px-4 py-3 text-gray-700">
+                      <Fragment key={payment.id}>
+                      <tr
+                        onClick={(e) => {
+                          if (payment.id.startsWith('temp-')) return;
+                          if ((e.target as HTMLElement).closest('a,button')) return;
+                          setEditingPayment(payment);
+                        }}
+                        title={payment.id.startsWith('temp-') ? undefined : 'Clic para editar el pago'}
+                        className="group border-b border-gray-50 hover:bg-blue-50/40 align-top cursor-pointer">
+                        <td className="px-4 py-3 text-gray-700 whitespace-nowrap">
                           {new Date(payment.fecha + 'T12:00:00').toLocaleDateString('es-CL', { day: '2-digit', month: 'short', year: 'numeric' })}
                         </td>
                         <td className="px-4 py-3 text-xs text-gray-500">{METODO_LABELS[payment.metodo] ?? payment.metodo}</td>
-                        <td className="px-4 py-3 text-xs text-gray-400 font-mono">{payment.referencia ?? '—'}</td>
-                        <td className="px-4 py-3 text-xs text-gray-400">{payment.notas ?? '—'}</td>
-                        <td className="px-4 py-3 text-right font-semibold text-[#1d65c5]">{clp(payment.monto_clp)}</td>
-                        <td className="px-4 py-3">
-                          <button onClick={() => handleDeletePayment(payment)}
-                            className="text-xs text-red-400 hover:underline">Eliminar</button>
+                        <td className="px-4 py-3 text-xs text-gray-400">
+                          {payment.referencia && <span className="font-mono block">{payment.referencia}</span>}
+                          {payment.notas && <span className="block">{payment.notas}</span>}
+                          {!payment.referencia && !payment.notas && '—'}
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          {payment.factura ? (
+                            <div className="flex flex-col gap-0.5 tabular-nums">
+                              <span className="font-semibold text-gray-700">
+                                {payment.factura.doc_url ? (
+                                  <a href={payment.factura.doc_url} target="_blank" rel="noopener noreferrer"
+                                    className="text-[#1d65c5] hover:underline">N° {payment.factura.folio} ↗</a>
+                                ) : <>N° {payment.factura.folio}</>}
+                                {payment.factura.estado === 'anulada' && <span className="ml-1 text-red-500">(anulada)</span>}
+                              </span>
+                              <span className="text-gray-400">
+                                Neto {clp(payment.factura.neto_clp)} · IVA {clp(payment.factura.iva_clp)}
+                              </span>
+                              <span className="text-gray-600">Total {clp(payment.factura.total_clp)}</span>
+                            </div>
+                          ) : payment.id.startsWith('temp-') ? (
+                            <span className="text-gray-300">—</span>
+                          ) : (
+                            <button onClick={() => { setInvoiceFor(invoiceFor === payment.id ? null : payment.id); setPaymentError(null); }}
+                              className="text-[#389fe0] hover:underline font-medium">+ Adjuntar factura</button>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-right text-xs tabular-nums">
+                          {(payment.comision_clp ?? 0) > 0
+                            ? <span className="text-amber-700 font-semibold">{clp(payment.comision_clp ?? 0)}</span>
+                            : <span className="text-gray-300">—</span>}
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-[#1d65c5] tabular-nums">{clp(payment.monto_clp)}</td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          {!payment.id.startsWith('temp-') && (
+                            <button onClick={() => setEditingPayment(payment)}
+                              className="text-xs text-[#389fe0] hover:underline mr-3 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity">
+                              ✎ Editar
+                            </button>
+                          )}
+                          {payment.factura ? (
+                            <button onClick={() => handleRemoveInvoice(payment)}
+                              className="text-xs text-red-400 hover:underline">Quitar factura</button>
+                          ) : (
+                            <button onClick={() => handleDeletePayment(payment)}
+                              className="text-xs text-red-400 hover:underline">Eliminar</button>
+                          )}
                         </td>
                       </tr>
+                      {invoiceFor === payment.id && !payment.factura && (
+                        <tr className="border-b border-gray-100">
+                          <td colSpan={7} className="p-0">
+                            <PaymentInvoiceForm
+                              projectId={project.id}
+                              payment={payment}
+                              comisionTarjetaPct={comisionTarjetaPct}
+                              onCancel={() => setInvoiceFor(null)}
+                              onDone={() => { setInvoiceFor(null); router.refresh(); }}
+                            />
+                          </td>
+                        </tr>
+                      )}
+                      </Fragment>
                     ))}
                   </tbody>
                   <tfoot>
                     <tr className="border-t border-gray-200 bg-blue-50/30">
-                      <td colSpan={4} className="px-4 py-3 text-sm text-gray-500 font-medium">Total cobrado</td>
-                      <td className="px-4 py-3 text-right font-bold text-[#1d65c5]">{clp(totalCobrado)}</td>
+                      <td colSpan={4} className="px-4 py-3 text-sm text-gray-500 font-medium">
+                        Total recibido
+                        {totalFacturado > 0 && (
+                          <span className="block text-xs font-normal text-gray-400">
+                            Facturado {clp(totalFacturado)} (neto {clp(totalFacturadoNeto)})
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right text-xs font-semibold text-amber-700 tabular-nums">
+                        {totalComision > 0 ? clp(totalComision) : ''}
+                      </td>
+                      <td className="px-4 py-3 text-right font-bold text-[#1d65c5] tabular-nums">{clp(totalCobrado)}</td>
                       <td></td>
                     </tr>
                     {porCobrar > 0 && (
                       <tr className="bg-amber-50/40">
-                        <td colSpan={4} className="px-4 py-3 text-sm text-amber-700 font-medium">Por cobrar</td>
-                        <td className="px-4 py-3 text-right font-bold text-amber-700">{clp(porCobrar)}</td>
+                        <td colSpan={5} className="px-4 py-3 text-sm text-amber-700 font-medium">Por cobrar</td>
+                        <td className="px-4 py-3 text-right font-bold text-amber-700 tabular-nums">{clp(porCobrar)}</td>
                         <td></td>
                       </tr>
                     )}
@@ -1799,6 +2137,17 @@ export default function ProjectDetail({
               )}
             </div>
           </div>
+        )}
+
+        {editingPayment && (
+          <EditPaymentModal
+            projectId={project.id}
+            payment={editingPayment}
+            metodoLabels={METODO_LABELS}
+            comisionTarjetaPct={comisionTarjetaPct}
+            onClose={() => setEditingPayment(null)}
+            onSaved={() => { setEditingPayment(null); router.refresh(); }}
+          />
         )}
 
         {/* ═══ CUENTA CORRIENTE ═════════════════════════════════════════════ */}
@@ -1831,7 +2180,7 @@ export default function ProjectDetail({
           }> = [
             ...payments.map(p => ({
               id: p.id, fecha: p.fecha,
-              concepto: `Pago cliente · ${METODO_LABELS[p.metodo] ?? p.metodo}${p.referencia ? ` · ${p.referencia}` : ''}`,
+              concepto: `Pago cliente · ${METODO_LABELS[p.metodo] ?? p.metodo}${p.factura?.folio ? ` · Fact. ${p.factura.folio}` : ''}${p.referencia ? ` · ${p.referencia}` : ''}${p.comision_clp ? ` · comisión ${clp(p.comision_clp)}` : ''}`,
               tipo: 'cobro' as const, badge: 'Ingreso', badgeColor: 'bg-blue-50 text-blue-600',
               monto: p.monto_clp,
             })),
