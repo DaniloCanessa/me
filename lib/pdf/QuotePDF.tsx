@@ -2,7 +2,7 @@ import {
   Document, Page, Text, View, StyleSheet, Image,
 } from '@react-pdf/renderer';
 import type { Quote, QuoteItem } from '@/lib/types';
-import { totalConTarjeta, COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
+import { totalConTarjeta, totalesVenta, COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
 import { fechaEmisionISO, formatFecha, sumarDiasISO } from '@/lib/quote-date';
 
 // ─── Estilos ──────────────────────────────────────────────────────────────────
@@ -119,11 +119,7 @@ export function QuotePDF({ quote, logoSrc, comisionTarjetaPct = COMISION_TARJETA
 }) {
   const items = quote.items ?? [];
 
-  const subtotalNeto  = items.reduce((acc, item) => {
-    return acc + item.unit_price_clp * item.quantity * (1 - item.discount_percent / 100);
-  }, 0);
-  const iva           = Math.round(subtotalNeto * 0.19);
-  const total         = Math.round(subtotalNeto + iva);
+  const { neto: subtotalNeto, iva, total } = totalesVenta(items);
   const totalTarjeta  = totalConTarjeta(total, comisionTarjetaPct);
 
   return (

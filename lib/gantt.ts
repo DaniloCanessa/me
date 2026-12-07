@@ -11,11 +11,15 @@ export type StageInput = {
   avance_pct: number;
   notas?: string | null;
   inicio_manual?: string | null; // fecha de inicio fijada a mano (si no, automática)
+  fin_real?: string | null;      // fecha real de término (solo con avance 100%)
+  peso_pct?: number | null;      // % del proyecto en el avance (null en todas = por días)
 };
 
 export type ScheduledStage<T extends StageInput = StageInput> = T & {
   inicio: string;        // YYYY-MM-DD
-  fin: string;           // YYYY-MM-DD (inclusive)
+  fin: string;           // YYYY-MM-DD (inclusive) — planificado
+  finReal: string | null;     // término real (terminada con fecha registrada)
+  desvioDias: number | null;  // días hábiles reales vs plan: + atraso, − adelanto, 0 a tiempo
   atrasoDias: number;    // días hábiles de atraso (0 si a tiempo o terminada)
   estado: 'terminada' | 'atrasada' | 'en_curso' | 'pendiente';
 };
@@ -100,24 +104,97 @@ export function scheduleStages<T extends StageInput>(stages: T[], projectStart: 
         : st.paralela ? prevInicio : nextBusinessDay(prevFin);
     const fin = endAfterBusinessDays(inicio, st.duracion_dias);
     const terminada = st.avance_pct >= 100;
+    const finReal = terminada && st.fin_real ? st.fin_real : null;
+    const desvioDias = finReal === null ? null
+      : finReal >= fin ? businessDaysAfter(fin, finReal) : -businessDaysAfter(finReal, fin);
     const atrasoDias = terminada ? 0 : businessDaysAfter(fin, hoy);
     const estado: ScheduledStage['estado'] = terminada ? 'terminada'
       : atrasoDias > 0 ? 'atrasada'
       : hoy >= inicio ? 'en_curso'
       : 'pendiente';
-    out.push({ ...st, inicio, fin, atrasoDias, estado });
+    out.push({ ...st, inicio, fin, finReal, desvioDias, atrasoDias, estado });
     prevInicio = inicio;
+    // Las siguientes se encadenan desde el término REAL si la etapa ya terminó:
+    // así el atraso queda en la etapa que lo causó y no en las que vienen después.
+    const finCadena = finReal ?? fin;
     // Con etapas en paralelo, la siguiente espera a la que termine más tarde
     // (una etapa con fecha manual reinicia la cadena desde su propio término)
     const anterior = prevFin as string | null;
-    prevFin = st.paralela && !st.inicio_manual && anterior !== null && anterior > fin ? anterior : fin;
+    prevFin = st.paralela && !st.inicio_manual && anterior !== null && anterior > finCadena ? anterior : finCadena;
   }
   return out;
 }
 
-/** Fecha en que terminan todas las etapas. */
+/** Fecha en que terminan todas las etapas (real en las terminadas, plan en el resto). */
 export function finPlanificado(sched: ScheduledStage[]): string | null {
-  return sched.reduce<string | null>((m, s) => (m === null || s.fin > m ? s.fin : m), null);
+  return sched.reduce<string | null>((m, s) => {
+    const f = s.finReal ?? s.fin;
+    return m === null || f > m ? f : m;
+  }, null);
+}
+
+/** Desvío de las etapas terminadas con fecha real: total y las que se atrasaron. */
+export function resumenDesvios(sched: ScheduledStage[]) {
+  const medidas = sched.filter(s => s.desvioDias !== null);
+  const atrasadas = medidas.filter(s => (s.desvioDias ?? 0) > 0)
+    .sort((a, b) => (b.desvioDias ?? 0) - (a.desvioDias ?? 0));
+  const total = medidas.reduce((t, s) => t + (s.desvioDias ?? 0), 0);
+  return { medidas: medidas.length, atrasadas, total };
+}
+
+// ─── Pesos del avance ────────────────────────────────────────────────────────
+
+/** ¿El proyecto usa pesos definidos a mano? (si no, se pondera por días hábiles) */
+export function usaPesos(stages: Pick<StageInput, 'peso_pct'>[]): boolean {
+  return stages.some(s => s.peso_pct != null);
+}
+
+/**
+ * Fracción (0–1) del proyecto que representa cada etapa. Con pesos definidos se
+ * normalizan (las etapas sin peso valen 0); sin pesos, se reparte por días hábiles.
+ */
+export function pesosEfectivos(stages: Pick<StageInput, 'peso_pct' | 'duracion_dias'>[]): number[] {
+  const crudos = usaPesos(stages)
+    ? stages.map(s => Math.max(0, Number(s.peso_pct ?? 0)))
+    : stages.map(s => s.duracion_dias);
+  const total = crudos.reduce((a, b) => a + b, 0);
+  return crudos.map(x => (total > 0 ? x / total : 0));
+}
+
+/**
+ * Cambia el peso de UNA etapa a `nuevoPct` y reajusta las demás en proporción a
+ * su peso actual para que todo siga sumando 100% (sin pesos previos, parte del
+ * reparto por días). Devuelve el peso (en %, 1 decimal) de todas las etapas.
+ */
+export function repartirPesos(
+  stages: (Pick<StageInput, 'peso_pct' | 'duracion_dias'> & { id: string })[],
+  id: string,
+  nuevoPct: number,
+): { id: string; peso: number }[] {
+  const r1 = (x: number) => Math.round(x * 10) / 10;
+  const actual = pesosEfectivos(stages).map(w => w * 100);
+  const k = stages.findIndex(s => s.id === id);
+  if (k < 0) return stages.map((s, i) => ({ id: s.id, peso: r1(actual[i]) }));
+  const otros = stages.length - 1;
+  const objetivo = otros === 0 ? 100 : Math.min(100, Math.max(0, nuevoPct));
+  const resto = 100 - objetivo;
+  const sumaOtros = actual.reduce((t, w, i) => (i === k ? t : t + w), 0);
+  const pesos = stages.map((_, i) =>
+    i === k ? r1(objetivo) : r1(sumaOtros > 0 ? (actual[i] * resto) / sumaOtros : resto / otros));
+  // El redondeo se corrige en la otra etapa de mayor peso, para sumar exactamente 100
+  const dif = r1(100 - pesos.reduce((a, b) => a + b, 0));
+  if (dif !== 0 && otros > 0) {
+    let j = -1;
+    pesos.forEach((p, i) => { if (i !== k && (j < 0 || p > pesos[j])) j = i; });
+    pesos[j] = r1(Math.max(0, pesos[j] + dif));
+  }
+  return stages.map((s, i) => ({ id: s.id, peso: pesos[i] }));
+}
+
+/** Avance del proyecto (0–100) ponderado por los pesos efectivos. */
+export function avanceProyecto(stages: Pick<StageInput, 'peso_pct' | 'duracion_dias' | 'avance_pct'>[]): number {
+  const w = pesosEfectivos(stages);
+  return Math.round(stages.reduce((s, x, i) => s + w[i] * x.avance_pct, 0));
 }
 
 // ─── Sub-estado ──────────────────────────────────────────────────────────────
@@ -132,10 +209,7 @@ export function subEstadoProyecto(
   opts: { estadoProyecto: string; fechaTermino: string | null; hoy?: string },
 ): { subEstado: SubEstado; atrasoMax: number; avance: number } {
   const hoy = opts.hoy ?? hoyChileISO();
-  const totalDias = sched.reduce((s, x) => s + x.duracion_dias, 0);
-  const avance = totalDias > 0
-    ? Math.round(sched.reduce((s, x) => s + x.duracion_dias * x.avance_pct, 0) / totalDias)
-    : 0;
+  const avance = avanceProyecto(sched);
 
   if (opts.estadoProyecto === 'completado') return { subEstado: 'terminado', atrasoMax: 0, avance: sched.length ? avance : 100 };
   if (!sched.length) return { subEstado: 'sin_planificar', atrasoMax: 0, avance: 0 };

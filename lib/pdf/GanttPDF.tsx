@@ -127,7 +127,14 @@ export function GanttPDF({
                 <Text style={[S.td, { width: COLS.resp, textAlign: 'center', fontFamily: 'Helvetica-Bold', color: '#1d65c5' }]}>{s.responsable ?? ''}</Text>
                 <Text style={[S.td, { width: COLS.dias, textAlign: 'center' }]}>{s.duracion_dias}</Text>
                 <Text style={[S.td, { width: COLS.inicio, textAlign: 'center' }]}>{fmtCorto(s.inicio)}</Text>
-                <Text style={[S.td, { width: COLS.fin, textAlign: 'center' }]}>{fmtCorto(s.fin)}</Text>
+                <Text style={[S.td, { width: COLS.fin, textAlign: 'center' }]}>
+                  {fmtCorto(s.fin)}
+                  {(s.desvioDias ?? 0) !== 0 && (
+                    <Text style={{ color: (s.desvioDias ?? 0) > 0 ? '#dc2626' : '#15803d', fontFamily: 'Helvetica-Bold' }}>
+                      {' '}{(s.desvioDias ?? 0) > 0 ? `+${s.desvioDias}` : `−${-(s.desvioDias ?? 0)}`}
+                    </Text>
+                  )}
+                </Text>
                 <Text style={[S.td, { width: COLS.av, textAlign: 'center', color: ESTADO[s.estado].text }]}>{s.avance_pct}%</Text>
               </View>
             ))}

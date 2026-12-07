@@ -7,11 +7,16 @@ import { getAdminUser } from '@/lib/auth';
 import { uploadSalesInvoiceDoc, deleteSalesInvoiceDoc } from '@/lib/db/sales';
 import { uploadReceiptImage, findDuplicatePurchase } from '@/lib/db/expenses';
 import { getDefaultAccountId } from '@/lib/db/accounts';
+import { getComisionTarjetaPct } from '@/lib/db/config';
+import type { FormaPagoProyecto, AprobacionCosto, MotivoCosto } from '@/lib/db/projects';
 
 // ─── Crear proyecto desde cotización ─────────────────────────────────────────
 
-export async function createProjectFromQuote(quoteId: string) {
+export async function createProjectFromQuote(quoteId: string, formaPago: FormaPagoProyecto) {
   const db = getSupabaseAdmin();
+  if (formaPago !== 'contado' && formaPago !== 'tarjeta') {
+    return { error: 'Indica si el cliente pagará al contado o con tarjeta.' };
+  }
 
   // Si ya existe un proyecto para esta cotización, redirigir al existente
   const { data: existing } = await db
@@ -65,6 +70,9 @@ export async function createProjectFromQuote(quoteId: string) {
       installation_id: installationId,
       nombre:          `Proyecto ${quote.quote_number}`,
       estado:          'pendiente',
+      forma_pago:      formaPago,
+      // Se congela el % vigente: un cambio posterior en config no mueve lo acordado
+      comision_tarjeta_pct: formaPago === 'tarjeta' ? await getComisionTarjetaPct() : null,
     })
     .select('id')
     .single();
@@ -102,14 +110,26 @@ export async function createProjectFromQuote(quoteId: string) {
 
 export async function updateProject(id: string, formData: FormData) {
   const db = getSupabaseAdmin();
-  const { error } = await db.from('projects').update({
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const payload: Record<string, any> = {
     nombre:        formData.get('nombre') as string,
     estado:        formData.get('estado') as string,
     fecha_inicio:  (formData.get('fecha_inicio') as string) || null,
     fecha_termino: (formData.get('fecha_termino') as string) || null,
     notas:         (formData.get('notas') as string) || null,
     updated_at:    new Date().toISOString(),
-  }).eq('id', id);
+  };
+  const formaPago = formData.get('forma_pago') as string | null;
+  if (formaPago === 'contado' || formaPago === 'tarjeta') {
+    const { data: actual } = await db.from('projects')
+      .select('forma_pago, comision_tarjeta_pct').eq('id', id).single();
+    payload.forma_pago = formaPago;
+    if (formaPago === 'contado') payload.comision_tarjeta_pct = null;
+    else if (actual?.forma_pago !== 'tarjeta' || actual?.comision_tarjeta_pct == null) {
+      payload.comision_tarjeta_pct = await getComisionTarjetaPct();
+    }
+  }
+  const { error } = await db.from('projects').update(payload).eq('id', id);
 
   if (error) return { error: error.message };
   revalidatePath(`/admin/projects/${id}`);
@@ -195,6 +215,16 @@ export async function addProjectCost(projectId: string, formData: FormData) {
     insertData.con_iva = formData.get('con_iva') === 'true';
   }
 
+  // Aprobación del cliente: aprobado → se le cobra cobro_clp (c/IVA);
+  // rechazado → lo asume Mercado Energy; pendiente → aún no se cobra.
+  const aprobacion = (formData.get('aprobacion_cliente') as AprobacionCosto | null) ?? 'pendiente';
+  if (!['pendiente', 'aprobado', 'rechazado'].includes(aprobacion)) return { error: 'Aprobación inválida' };
+  insertData.aprobacion_cliente = aprobacion;
+  const cobro = parseFloat(formData.get('cobro_clp') as string);
+  insertData.cobro_clp = Number.isFinite(cobro) && cobro >= 0 ? Math.round(cobro) : null;
+  const motivo = (formData.get('motivo') as MotivoCosto | null) || null;
+  insertData.motivo = motivo && ['error_proyecto', 'mayor_costo', 'pedido_cliente', 'otro'].includes(motivo) ? motivo : null;
+
   const { error } = await db.from('project_costs').insert(insertData);
 
   if (error) return { error: error.message };
@@ -238,6 +268,24 @@ export async function importCostsAsPurchases(projectId: string) {
 
   if (error) return { error: error.message };
 
+  revalidatePath(`/admin/projects/${projectId}`);
+  return { ok: true };
+}
+
+// Cambia la aprobación del cliente de un costo adicional (y el monto a cobrar).
+export async function updateProjectCostApproval(
+  projectId: string,
+  costId: string,
+  aprobacion: AprobacionCosto,
+  cobroClp: number | null,
+) {
+  if (!['pendiente', 'aprobado', 'rechazado'].includes(aprobacion)) return { error: 'Aprobación inválida' };
+  if (cobroClp != null && (!Number.isFinite(cobroClp) || cobroClp < 0)) return { error: 'Monto a cobrar inválido' };
+  const db = getSupabaseAdmin();
+  const { error } = await db.from('project_costs')
+    .update({ aprobacion_cliente: aprobacion, cobro_clp: cobroClp == null ? null : Math.round(cobroClp) })
+    .eq('id', costId).eq('project_id', projectId);
+  if (error) return { error: error.message };
   revalidatePath(`/admin/projects/${projectId}`);
   return { ok: true };
 }

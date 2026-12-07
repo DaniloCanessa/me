@@ -2,7 +2,7 @@
 
 import { getSupabaseAdmin } from '@/lib/supabase';
 import { revalidatePath } from 'next/cache';
-import { FORMA_PAGO_DEFAULT } from '@/lib/quote-terms';
+import { FORMA_PAGO_DEFAULT, totalesVenta } from '@/lib/quote-terms';
 import { redirect } from 'next/navigation';
 import { findClienteExistente } from '@/lib/db/clients';
 import { getAdminUser } from '@/lib/auth';
@@ -246,15 +246,11 @@ async function recalcTotals(quoteId: string) {
     .select('quantity, unit_price_clp, discount_percent, total_clp')
     .eq('quote_id', quoteId);
 
-  const subtotal_neto = (items ?? []).reduce((acc, item) => {
-    return acc + item.unit_price_clp * item.quantity * (1 - item.discount_percent / 100);
-  }, 0);
-
-  const total_con_iva = Math.round(subtotal_neto * 1.19);
+  const { neto, total } = totalesVenta(items ?? []);
 
   await db.from('quotes').update({
-    subtotal_clp: Math.round(subtotal_neto),
-    total_clp:    total_con_iva,
+    subtotal_clp: neto,
+    total_clp:    total,
     updated_at:   new Date().toISOString(),
   }).eq('id', quoteId);
 }
@@ -484,8 +480,8 @@ export async function createQuoteFromSimulation(p: SimulationQuotePayload) {
     });
   }
 
-  const subtotalNeto = items.reduce((s, i) => s + i.neto, 0);
-  const totalConIva  = Math.round(subtotalNeto * 1.19);
+  const { neto: subtotalNeto, total: totalConIva } = totalesVenta(
+    items.map(i => ({ unit_price_clp: i.neto, quantity: 1, discount_percent: 0 })));
 
   const { data: quote, error } = await db
     .from('quotes')

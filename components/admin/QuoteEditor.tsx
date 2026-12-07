@@ -10,7 +10,7 @@ import {
 import { createProjectFromQuote } from '@/app/admin/projects/actions';
 import { getProductById } from '@/app/admin/products/actions';
 import { fechaEmisionISO } from '@/lib/quote-date';
-import { FORMAS_PAGO, totalConTarjeta, COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
+import { FORMAS_PAGO, totalConTarjeta, totalesVenta, COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
 import ProductEditForm, { type Product as FullProduct } from '@/app/admin/products/[id]/ProductEditForm';
 
 // ─── Tipos locales ────────────────────────────────────────────────────────────
@@ -708,6 +708,7 @@ export default function QuoteEditor({
 }) {
   const [isPending, start] = useTransition();
   const [projectError, setProjectError] = useState<string | null>(null);
+  const [elegirPago, setElegirPago] = useState(false);
   const [showPanel, setShowPanel] = useState(true);
   const [condiciones, setCondiciones] = useState(quote.client_notes ?? '');
   const condicionesRef = useRef<HTMLTextAreaElement>(null);
@@ -774,11 +775,7 @@ export default function QuoteEditor({
   }
 
   // Totales calculados en tiempo real desde los ítems
-  const subtotalNeto = items.reduce((acc, item) => {
-    return acc + item.unit_price_clp * item.quantity * (1 - item.discount_percent / 100);
-  }, 0);
-  const iva   = Math.round(subtotalNeto * 0.19);
-  const total = Math.round(subtotalNeto * 1.19);
+  const { neto: subtotalNeto, iva, total } = totalesVenta(items);
 
   // Utilidad de la cotización (interno, no va al PDF). Solo suman los ítems
   // con costo: si se sumara la venta de un ítem sin costo, su precio entero
@@ -844,17 +841,46 @@ export default function QuoteEditor({
               </Link>
             ) : (
               <button
-                onClick={() => start(async () => {
-                  setProjectError(null);
-                  const r = await createProjectFromQuote(quote.id);
-                  if (r && 'error' in r && r.error) setProjectError(r.error);
-                })}
+                onClick={() => { setProjectError(null); setElegirPago(v => !v); }}
                 disabled={isPending}
                 className="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-xl text-sm font-semibold transition-colors disabled:opacity-50"
               >
                 🏗️ Crear proyecto
               </button>
             )
+          )}
+          {quote.status === 'accepted' && !existingProjectId && elegirPago && (
+            <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4"
+              onClick={(e) => { if (e.target === e.currentTarget && !isPending) setElegirPago(false); }}>
+            <div className="w-full max-w-lg bg-white rounded-2xl shadow-xl p-5 flex flex-col gap-3">
+              <p className="text-base font-semibold text-gray-900">Crear proyecto · ¿cómo pagará el cliente?</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {([
+                  { v: 'contado' as const, titulo: '💵 Contado', detalle: 'Transferencia, efectivo o cheque', monto: total },
+                  { v: 'tarjeta' as const, titulo: '💳 Tarjeta', detalle: `Incluye recargo Transbank ${comisionTarjetaPct.toFixed(2).replace('.', ',')}% + IVA`, monto: totalConTarjeta(total, comisionTarjetaPct) },
+                ]).map(op => (
+                  <button key={op.v} type="button" disabled={isPending}
+                    onClick={() => start(async () => {
+                      setProjectError(null);
+                      const r = await createProjectFromQuote(quote.id, op.v);
+                      if (r && 'error' in r && r.error) setProjectError(r.error);
+                    })}
+                    className="text-left bg-white border border-gray-200 hover:border-green-500 hover:ring-2 hover:ring-green-200 rounded-xl px-4 py-3 transition disabled:opacity-50">
+                    <span className="block text-sm font-semibold text-gray-900">{op.titulo}</span>
+                    <span className="block text-xs text-gray-500">{op.detalle}</span>
+                    <span className="block text-base font-bold text-gray-900 tabular-nums mt-1">{clp(op.monto)}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-gray-500">Se puede cambiar después en los datos del proyecto.</p>
+                <button type="button" onClick={() => setElegirPago(false)} disabled={isPending}
+                  className="text-xs text-gray-500 hover:underline">Cancelar</button>
+              </div>
+              {isPending && <p className="text-xs text-gray-500">Creando proyecto…</p>}
+              {projectError && <p className="text-xs text-red-600">{projectError}</p>}
+            </div>
+            </div>
           )}
           {projectError && (
             <span className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-lg px-3 py-1.5 max-w-sm">{projectError}</span>

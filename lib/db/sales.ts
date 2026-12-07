@@ -1,4 +1,7 @@
 import { getSupabaseAdmin } from '@/lib/supabase';
+import { cobroCosto } from '@/lib/project-money';
+import { totalesVenta, type LineaVenta } from '@/lib/quote-terms';
+import type { ProjectCost } from '@/lib/db/projects';
 
 // Facturas de venta emitidas (módulo F29 — Fase A). El IVA débito del F29 sale
 // de la suma de iva_clp de las facturas emitidas del mes.
@@ -202,8 +205,13 @@ export async function getSalesInvoicePrefill(projectId: string): Promise<SalesIn
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const cli = (proj as any).clients as { nombre: string; rut: string | null } | null;
 
-  const { data: items } = await db.from('project_items').select('total_clp').eq('project_id', projectId);
-  const totalConIva = (items ?? []).reduce((s, it) => s + (Number((it as { total_clp: number }).total_clp) || 0), 0);
+  const { data: items } = await db.from('project_items')
+    .select('unit_price_clp, quantity, discount_percent').eq('project_id', projectId);
+  // Costos adicionales aprobados por el cliente: también se le cobran.
+  const { data: extras } = await db.from('project_costs').select('*').eq('project_id', projectId);
+  const totalConIva =
+    totalesVenta((items ?? []) as LineaVenta[]).total +
+    ((extras ?? []) as ProjectCost[]).reduce((s, c) => s + cobroCosto(c), 0);
   const neto = Math.round(totalConIva / IVA);
   const iva = Math.round(totalConIva - neto);
 

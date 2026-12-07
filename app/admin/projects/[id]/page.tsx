@@ -31,11 +31,11 @@ export default async function ProjectDetailPage({ params }: { params: Promise<{ 
   }));
 
   // Ítems originales de la cotización (para tab "Cotización original")
-  let quoteItems: Array<{ id: string; description: string; quantity: number; unit_price_clp: number; costo_proveedor_clp: number; total_clp: number }> = [];
+  let quoteItems: Array<{ id: string; description: string; quantity: number; unit_price_clp: number; costo_proveedor_clp: number; total_clp: number; discount_percent: number }> = [];
   if (project.quote_id) {
     const { data } = await db
       .from('quote_items')
-      .select('id, description, quantity, unit_price_clp, costo_proveedor_clp, total_clp, sort_order')
+      .select('id, description, quantity, unit_price_clp, costo_proveedor_clp, total_clp, discount_percent, sort_order')
       .eq('quote_id', project.quote_id)
       .order('sort_order');
     quoteItems = data ?? [];

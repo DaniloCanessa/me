@@ -13,6 +13,8 @@ export type ProjectRow = {
   notas: string | null;
   created_at: string;
   updated_at: string;
+  forma_pago?: FormaPagoProyecto | null;      // null = proyecto antiguo (se trata como contado)
+  comision_tarjeta_pct?: number | null;       // % neto vigente al elegir tarjeta
   // joined
   client_name: string;
   quote_number: string | null;
@@ -31,6 +33,11 @@ export type ProjectItem = {
   sort_order: number;
 };
 
+export type FormaPagoProyecto = 'contado' | 'tarjeta';
+
+export type AprobacionCosto = 'pendiente' | 'aprobado' | 'rechazado';
+export type MotivoCosto = 'error_proyecto' | 'mayor_costo' | 'pedido_cliente' | 'otro';
+
 export type ProjectCost = {
   id: string;
   project_id: string;
@@ -40,6 +47,10 @@ export type ProjectCost = {
   categoria: string;
   notas: string | null;
   created_at: string;
+  // Sin la migración proyecto_forma_pago_costos_aprobacion.sql estos vienen undefined
+  aprobacion_cliente?: AprobacionCosto;
+  cobro_clp?: number | null;       // c/IVA, lo que se cobra al cliente si está aprobado
+  motivo?: MotivoCosto | null;
 };
 
 export async function getProjects(): Promise<ProjectRow[]> {
@@ -209,6 +220,8 @@ export type ProjectStage = {
   avance_pct: number;
   notas: string | null;
   inicio_manual: string | null; // YYYY-MM-DD; null = automático (encadenada)
+  fin_real?: string | null;     // YYYY-MM-DD; término real (al 100%). Sin migración: undefined
+  peso_pct?: number | null;     // % del proyecto en el avance; todos null = se pondera por días
   sort_order: number;
 };
 
@@ -216,7 +229,7 @@ export async function getProjectStages(projectId: string): Promise<ProjectStage[
   const db = getSupabaseAdmin();
   const { data } = await db
     .from('project_stages')
-    .select('id, project_id, nombre, responsable, duracion_dias, paralela, avance_pct, notas, inicio_manual, sort_order')
+    .select('*')
     .eq('project_id', projectId)
     .order('sort_order', { ascending: true })
     .order('created_at', { ascending: true });

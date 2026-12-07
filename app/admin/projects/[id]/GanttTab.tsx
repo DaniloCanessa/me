@@ -2,11 +2,11 @@
 
 import { useOptimistic, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
-import { addProjectStage, updateProjectStage, deleteProjectStage, reorderProjectStages, loadStageTemplate, deleteAllProjectStages } from '../stages-actions';
+import { addProjectStage, updateProjectStage, deleteProjectStage, reorderProjectStages, loadStageTemplate, deleteAllProjectStages, saveStageWeights, setStageWeight } from '../stages-actions';
 import { PLANTILLAS_GANTT } from '@/lib/gantt';
 import type { ProjectStage } from '@/lib/db/projects';
 import {
-  scheduleStages, subEstadoProyecto, finPlanificado, addDays, isBusinessDay, hoyChileISO,
+  scheduleStages, subEstadoProyecto, finPlanificado, resumenDesvios, pesosEfectivos, usaPesos, addDays, isBusinessDay, hoyChileISO,
   SUB_ESTADO_INFO, type ScheduledStage,
 } from '@/lib/gantt';
 
@@ -26,11 +26,49 @@ const ESTADO_BAR: Record<ScheduledStage['estado'], { bar: string; fill: string; 
 
 const input = 'w-full rounded-lg border border-gray-200 px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white';
 
+// Desvío real vs plan en días hábiles: "+3 d" (atraso), "−1 d" (adelanto), "a tiempo"
+function DesvioBadge({ dias }: { dias: number | null }) {
+  if (dias === null) return null;
+  if (dias === 0) return <span className="text-[10px] font-semibold text-green-700 bg-green-50 rounded px-1">a tiempo</span>;
+  return dias > 0
+    ? <span className="text-[10px] font-semibold text-red-700 bg-red-50 rounded px-1" title="Días hábiles de atraso contra el plan">+{dias} d</span>
+    : <span className="text-[10px] font-semibold text-green-700 bg-green-50 rounded px-1" title="Días hábiles antes de lo planificado">−{-dias} d</span>;
+}
+
+// Peso editable en la tabla: guarda al salir del campo o con Enter (Esc cancela)
+function PesoInline({ valor, disabled, sinPeso, onGuardar }: {
+  valor: number; disabled: boolean; sinPeso: boolean; onGuardar: (pct: number) => void;
+}) {
+  const [txt, setTxt] = useState(String(valor));
+  function confirmar() {
+    const v = Math.round(Number(txt.replace(',', '.')) * 10) / 10;
+    if (!Number.isFinite(v) || v < 0 || v > 100) { setTxt(String(valor)); return; }
+    if (Math.abs(v - valor) >= 0.05) onGuardar(v); else setTxt(String(valor));
+  }
+  return (
+    <span className="inline-flex items-center gap-0.5">
+      <input type="number" min={0} max={100} step={0.5} inputMode="decimal" value={txt} disabled={disabled}
+        onChange={e => setTxt(e.target.value)} onBlur={confirmar}
+        onKeyDown={e => {
+          if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+          if (e.key === 'Escape') { setTxt(String(valor)); (e.target as HTMLInputElement).blur(); }
+        }}
+        title="% del proyecto · al cambiarlo, las demás etapas se reajustan para sumar 100%"
+        className={`w-14 rounded-lg border px-1.5 py-1 text-xs text-right tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-[#389fe0] ${
+          sinPeso ? 'border-amber-300 text-amber-700' : 'border-gray-200 text-gray-700'}`} />
+      <span className="text-[10px] text-gray-400">%</span>
+    </span>
+  );
+}
+
 // ─── Formulario de etapa (alta y edición) ─────────────────────────────────────
 
-function StageFields({ stage, sugerencias, esPrimera, compacto = false, inicioAuto = null }: {
+function StageFields({ stage, sugerencias, esPrimera, compacto = false, inicioAuto = null, finPlan = null, inicio = null, pesoActual = null }: {
   stage?: ProjectStage; sugerencias: string[]; esPrimera: boolean; compacto?: boolean; inicioAuto?: string | null;
+  finPlan?: string | null; inicio?: string | null; pesoActual?: number | null;
 }) {
+  // El término real solo se pide cuando la etapa queda al 100%
+  const [avance, setAvance] = useState(stage?.avance_pct ?? 0);
   return (
     <>
       <div className={compacto ? 'col-span-2' : 'col-span-2 sm:col-span-2'}>
@@ -51,8 +89,29 @@ function StageFields({ stage, sugerencias, esPrimera, compacto = false, inicioAu
       </div>
       <div>
         <label className="text-[11px] text-gray-500 mb-0.5 block">Avance %</label>
-        <input name="avance_pct" type="number" min={0} max={100} step={5} defaultValue={stage?.avance_pct ?? 0} className={input} />
+        <input name="avance_pct" type="number" min={0} max={100} step={5} value={avance}
+          onChange={e => setAvance(Number(e.target.value))} className={input} />
       </div>
+      {pesoActual !== null && (
+        <div>
+          <label className="text-[11px] text-gray-500 mb-0.5 block" title="% del proyecto que representa la etapa; las demás se reajustan para sumar 100%">
+            Peso %
+          </label>
+          <input type="hidden" name="peso_actual" value={pesoActual} />
+          <input name="peso_pct" type="number" min={0} max={100} step={0.1} defaultValue={pesoActual} className={input} />
+        </div>
+      )}
+      {finPlan && <input type="hidden" name="fin_plan" value={finPlan} />}
+      {avance >= 100 && (
+        <div className={compacto ? 'col-span-2' : ''}>
+          <label className="text-[11px] text-gray-500 mb-0.5 block" title="Cuándo terminó de verdad: sirve para ver el desvío contra el plan">
+            Término real
+          </label>
+          <input name="fin_real" type="date" required min={inicio ?? undefined}
+            defaultValue={stage?.fin_real ?? finPlan ?? ''} className={input} />
+          {finPlan && <span className="text-[10px] text-gray-400">plan {finPlan.slice(8, 10)}/{finPlan.slice(5, 7)}</span>}
+        </div>
+      )}
       <div className={compacto ? 'col-span-2' : 'col-span-2 sm:col-span-3'}>
         <label className="text-[11px] text-gray-500 mb-0.5 block">Notas</label>
         <input name="notas" defaultValue={stage?.notas ?? ''} placeholder="Opcional" className={input} />
@@ -105,6 +164,10 @@ export default function GanttTab({
   const [ventana, setVentana] = useState<{ x: number; y: number } | null>(null); // posición de la ventana flotante
   const [showAdd, setShowAdd] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Etapa que se está marcando al 100%: se pide la fecha real de término
+  const [cerrando, setCerrando] = useState<{ id: string; fecha: string } | null>(null);
+  // Panel de pesos del avance: % por etapa (texto para permitir decimales a medio escribir)
+  const [pesosEdit, setPesosEdit] = useState<Record<string, string> | null>(null);
   // Ancho de la columna de etapas del gráfico (arrastrable; se recuerda en este navegador)
   // (la pestaña solo se monta en el cliente al abrirla, así que leer localStorage aquí no desincroniza el SSR)
   const [anchoCol, setAnchoCol] = useState(() => {
@@ -152,6 +215,43 @@ export default function GanttTab({
   const { subEstado, atrasoMax, avance } = subEstadoProyecto(sched, { estadoProyecto, fechaTermino, hoy });
   const finPlan = finPlanificado(sched);
   const excede = !!(finPlan && fechaTermino && finPlan > fechaTermino);
+  const desvios = resumenDesvios(sched);
+  const conPesos = usaPesos(vista);
+  const pesos = pesosEfectivos(vista);                       // fracción 0–1 por etapa (mismo orden que vista/sched)
+  const sinPeso = conPesos ? vista.filter(x => x.peso_pct == null).length : 0;
+  const fmtPct = (x: number) => (Math.round(x * 10) / 10).toString().replace('.', ',');
+
+  // Abre el panel con los pesos actuales (o el reparto por días), sumando exactamente 100
+  function abrirPesos() {
+    const base = pesos.map(w => Math.round(w * 1000) / 10);
+    const dif = Math.round((100 - base.reduce((a, b) => a + b, 0)) * 10) / 10;
+    const iMax = base.indexOf(Math.max(...base));
+    if (iMax >= 0) base[iMax] = Math.round((base[iMax] + dif) * 10) / 10;
+    setPesosEdit(Object.fromEntries(vista.map((x, i) => [x.id, String(base[i])])));
+    setError(null);
+  }
+  const sumaPesos = pesosEdit
+    ? Math.round(vista.reduce((t, x) => t + (Number(String(pesosEdit[x.id] ?? '0').replace(',', '.')) || 0), 0) * 10) / 10
+    : 0;
+  // Cambia el peso de una etapa (las demás se reajustan en el servidor)
+  function guardarPeso(stageId: string, pct: number) {
+    setError(null);
+    start(async () => {
+      const r = await setStageWeight(projectId, stageId, pct);
+      if (r?.error) setError(r.error);
+      router.refresh();
+    });
+  }
+  function guardarPesos(porDias = false) {
+    setError(null);
+    start(async () => {
+      const r = await saveStageWeights(projectId, porDias ? null
+        : vista.map(x => ({ id: x.id, peso: Number(String(pesosEdit?.[x.id] ?? '0').replace(',', '.')) || 0 })));
+      if (r?.error) { setError(r.error); return; }
+      setPesosEdit(null);
+      router.refresh();
+    });
+  }
   const info = SUB_ESTADO_INFO[subEstado];
 
   // ── Orden ──
@@ -238,7 +338,10 @@ export default function GanttTab({
     window.addEventListener('pointermove', mover);
     window.addEventListener('pointerup', soltar);
   }
-  function avanceRapido(s: ProjectStage, pct: number) {
+  function avanceRapido(s: ScheduledStage<ProjectStage>, pct: number, finReal?: string) {
+    // Al llegar al 100% primero se pregunta la fecha real (por defecto, la planificada)
+    if (pct >= 100 && !finReal) { setCerrando({ id: s.id, fecha: s.fin_real ?? s.fin }); return; }
+    setCerrando(null);
     const fd = new FormData();
     fd.set('nombre', s.nombre);
     fd.set('responsable', s.responsable ?? '');
@@ -247,6 +350,8 @@ export default function GanttTab({
     fd.set('notas', s.notas ?? '');
     fd.set('paralela', String(s.paralela));
     fd.set('inicio_manual', s.inicio_manual ?? '');
+    fd.set('fin_plan', s.fin);
+    if (finReal) fd.set('fin_real', finReal);
     start(async () => {
       const r = await updateProjectStage(projectId, s.id, fd);
       if (r?.error) setError(r.error);
@@ -294,13 +399,23 @@ export default function GanttTab({
       {/* Cabecera: sub-estado y resumen */}
       <div className="bg-white rounded-2xl border border-gray-100 px-5 py-4 flex flex-wrap items-center gap-x-6 gap-y-2">
         <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${info.cls}`}>{info.dot} {info.label}</span>
-        <span className="text-xs text-gray-500">Avance <b className="text-gray-800">{avance}%</b></span>
+        <span className="text-xs text-gray-500" title={conPesos ? 'Ponderado por los pesos definidos' : 'Ponderado por días hábiles (define pesos para ajustarlo)'}>
+          Avance <b className="text-gray-800">{avance}%</b>
+          <span className="text-gray-400"> · {conPesos ? 'por pesos' : 'por días'}</span>
+        </span>
         {atrasoMax > 0 && <span className="text-xs text-red-600">Atraso máx. {atrasoMax} día{atrasoMax === 1 ? '' : 's'} hábil{atrasoMax === 1 ? '' : 'es'}</span>}
         <span className="text-xs text-gray-500">Inicio <b className="text-gray-800">{fmt(fechaInicio)}</b></span>
         <span className="text-xs text-gray-500">Término proyecto <b className="text-gray-800">{fechaTermino ? fmt(fechaTermino) : '—'}</b></span>
         {finPlan && (
           <span className={`text-xs ${excede ? 'text-red-600 font-semibold' : 'text-gray-500'}`}>
             Fin según etapas <b>{fmt(finPlan)}</b>{excede ? ' — se pasa de la fecha de término' : ''}
+          </span>
+        )}
+        {desvios.medidas > 0 && (
+          <span className={`text-xs ${desvios.total > 0 ? 'text-red-600' : 'text-green-700'}`}
+            title="Suma del desvío real vs plan de las etapas terminadas">
+            Desvío real {desvios.total > 0 ? `+${desvios.total}` : desvios.total === 0 ? '0' : `−${-desvios.total}`} días hábiles
+            <span className="text-gray-400"> ({desvios.medidas} etapa{desvios.medidas === 1 ? '' : 's'} terminada{desvios.medidas === 1 ? '' : 's'})</span>
           </span>
         )}
         <div className="ml-auto flex gap-2">
@@ -317,11 +432,32 @@ export default function GanttTab({
 
       {error && <p className="text-xs text-red-600 bg-red-50 border border-red-100 rounded-xl px-4 py-2">{error}</p>}
 
+      {desvios.atrasadas.length > 0 && (
+        <div className="bg-red-50/50 border border-red-100 rounded-2xl px-5 py-3">
+          <p className="text-xs font-semibold text-red-700 mb-1.5">Dónde nos atrasamos (término real vs plan)</p>
+          <ul className="flex flex-col gap-1">
+            {desvios.atrasadas.map(s => (
+              <li key={s.id} className="text-xs text-gray-700 flex flex-wrap items-center gap-2">
+                <DesvioBadge dias={s.desvioDias} />
+                <span className="font-medium">{s.nombre}</span>
+                <span className="text-gray-400">plan {fmt(s.fin)} → real {fmt(s.finReal!)} · {s.duracion_dias} día{s.duracion_dias === 1 ? '' : 's'} planificado{s.duracion_dias === 1 ? '' : 's'}</span>
+                {s.notas && <span className="text-gray-400 italic">“{s.notas}”</span>}
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-gray-400 mt-1.5">Anota la causa en las notas de la etapa para recordarla en los próximos proyectos.</p>
+        </div>
+      )}
+
       {/* Etapas */}
       <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden">
         <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
           <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Etapas del proyecto</p>
           <div className="flex items-center gap-4">
+            {vista.length > 0 && (
+              <button onClick={() => (pesosEdit ? setPesosEdit(null) : abrirPesos())} disabled={isPending}
+                className="text-xs text-[#389fe0] hover:underline font-medium">⚖️ Pesos del avance</button>
+            )}
             {vista.length > 0 && (
               <button onClick={eliminarCarta} disabled={isPending}
                 className="text-xs text-red-400 hover:text-red-600 font-medium disabled:opacity-50">Eliminar carta Gantt</button>
@@ -343,6 +479,54 @@ export default function GanttTab({
                 className="border border-gray-200 text-gray-500 hover:bg-gray-50 px-4 py-2 rounded-xl text-sm">Cancelar</button>
             </div>
           </form>
+        )}
+
+        {pesosEdit && vista.length > 0 && (
+          <div className="px-5 py-4 border-b border-gray-100 bg-amber-50/30 flex flex-col gap-3">
+            <div>
+              <p className="text-sm font-semibold text-gray-800">⚖️ Peso de cada etapa en el avance del proyecto</p>
+              <p className="text-xs text-gray-500">
+                Cuánto del proyecto representa cada etapa (deben sumar 100%). Ej.: si la planta está instalada y solo falta
+                la declaración TE4, dale a TE4 un peso bajo (5%) y el avance quedará cerca del 95%.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1.5">
+              {vista.map((x, i) => (
+                <label key={x.id} className="flex items-center gap-2 text-xs text-gray-700">
+                  <span className="text-gray-400 w-4 text-right">{i + 1}</span>
+                  <span className="flex-1 truncate" title={x.nombre}>{x.nombre}</span>
+                  <span className="text-[10px] text-gray-400">{x.duracion_dias} d</span>
+                  <input type="number" min={0} max={100} step={0.5} inputMode="decimal"
+                    value={pesosEdit[x.id] ?? ''} onChange={e => setPesosEdit(p => ({ ...(p ?? {}), [x.id]: e.target.value }))}
+                    className="w-16 rounded-lg border border-gray-200 px-1.5 py-1 text-xs text-right tabular-nums bg-white focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
+                  <span className="text-gray-400">%</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <span className={`text-xs font-semibold ${Math.abs(sumaPesos - 100) <= 0.05 ? 'text-green-700' : 'text-red-600'}`}>
+                Suma {fmtPct(sumaPesos)}%{Math.abs(sumaPesos - 100) <= 0.05 ? ' ✓' : ` — faltan ${fmtPct(100 - sumaPesos)}%`}
+              </span>
+              <button type="button" onClick={() => guardarPesos()} disabled={isPending || Math.abs(sumaPesos - 100) > 0.05}
+                className="bg-[#389fe0] hover:bg-[#1d65c5] disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-semibold">
+                {isPending ? 'Guardando…' : 'Guardar pesos'}
+              </button>
+              {conPesos && (
+                <button type="button" onClick={() => guardarPesos(true)} disabled={isPending}
+                  title="Borra los pesos y vuelve a ponderar el avance por días hábiles"
+                  className="border border-gray-200 text-gray-600 hover:bg-gray-50 px-4 py-2 rounded-xl text-sm">Volver a ponderar por días</button>
+              )}
+              <button type="button" onClick={() => setPesosEdit(null)}
+                className="text-xs text-gray-500 hover:underline">Cancelar</button>
+            </div>
+          </div>
+        )}
+
+        {sinPeso > 0 && !pesosEdit && (
+          <p className="px-5 py-2 text-xs text-amber-700 bg-amber-50 border-b border-amber-100">
+            {sinPeso} etapa{sinPeso === 1 ? '' : 's'} sin peso (cuenta{sinPeso === 1 ? '' : 'n'} 0% en el avance).{' '}
+            <button type="button" onClick={abrirPesos} className="underline font-medium">Ajustar pesos</button>
+          </p>
         )}
 
         {vista.length === 0 ? (
@@ -367,8 +551,10 @@ export default function GanttTab({
                 <th className="text-left px-3 py-2 font-medium">Etapa</th>
                 <th className="text-center px-2 py-2 font-medium">Resp.</th>
                 <th className="text-center px-2 py-2 font-medium">Días</th>
+                <th className="text-center px-2 py-2 font-medium" title={conPesos ? '% del proyecto (pesos definidos)' : '% del proyecto según días hábiles'}>Peso</th>
                 <th className="text-left px-2 py-2 font-medium">Inicio</th>
-                <th className="text-left px-2 py-2 font-medium">Término</th>
+                <th className="text-left px-2 py-2 font-medium">Término plan</th>
+                <th className="text-left px-2 py-2 font-medium">Término real</th>
                 <th className="text-left px-2 py-2 font-medium">Avance</th>
                 <th className="text-left px-2 py-2 font-medium">Estado</th>
                 <th className="px-3 py-2"></th>
@@ -380,9 +566,10 @@ export default function GanttTab({
                 if (editId === s.id) {
                   return (
                     <tr key={s.id} className="border-b border-gray-100 bg-blue-50/30">
-                      <td colSpan={10} className="px-5 py-4">
+                      <td colSpan={12} className="px-5 py-4">
                         <form onSubmit={e => submit(e, s.id)} className="grid grid-cols-2 sm:grid-cols-6 gap-3">
-                          <StageFields stage={s} sugerencias={sugerenciasResp} esPrimera={idx === 0} inicioAuto={inicioAutomatico(idx)} />
+                          <StageFields stage={s} sugerencias={sugerenciasResp} esPrimera={idx === 0} inicioAuto={inicioAutomatico(idx)}
+                            finPlan={s.fin} inicio={s.inicio} pesoActual={Math.round(pesos[idx] * 1000) / 10} />
                           <div className="col-span-2 sm:col-span-6 flex gap-2">
                             <button type="submit" disabled={isPending}
                               className="bg-[#389fe0] hover:bg-[#1d65c5] disabled:opacity-50 text-white px-4 py-2 rounded-xl text-sm font-semibold">
@@ -436,12 +623,37 @@ export default function GanttTab({
                         : <span className="text-gray-300">—</span>}
                     </td>
                     <td className="px-2 py-2.5 text-center text-gray-600 tabular-nums">{s.duracion_dias}</td>
+                    <td className="px-2 py-2.5 text-center">
+                      <PesoInline key={`${s.id}-${pesos[idx]}`} valor={Math.round(pesos[idx] * 1000) / 10}
+                        disabled={isPending} sinPeso={conPesos && s.peso_pct == null}
+                        onGuardar={pct => guardarPeso(s.id, pct)} />
+                    </td>
                     <td className="px-2 py-2.5 text-xs text-gray-600 whitespace-nowrap">
                       {fmt(s.inicio)}{s.inicio_manual && <span className="ml-1" title="Fecha de inicio fijada a mano">📌</span>}
                     </td>
                     <td className="px-2 py-2.5 text-xs text-gray-600 whitespace-nowrap">{fmt(s.fin)}</td>
+                    <td className="px-2 py-2.5 text-xs text-gray-600 whitespace-nowrap">
+                      {cerrando?.id === s.id ? (
+                        <span className="flex items-center gap-1">
+                          <input type="date" value={cerrando.fecha} min={s.inicio} autoFocus
+                            onChange={e => setCerrando({ id: s.id, fecha: e.target.value })}
+                            title="Fecha real de término (por defecto la planificada)"
+                            className="rounded-lg border border-[#389fe0] px-1.5 py-0.5 text-xs bg-white" />
+                          <button type="button" disabled={isPending || !cerrando.fecha}
+                            onClick={() => avanceRapido(s, 100, cerrando.fecha)}
+                            className="text-[11px] font-semibold text-white bg-green-600 hover:bg-green-700 disabled:opacity-50 rounded-lg px-2 py-1">✓</button>
+                          <button type="button" onClick={() => setCerrando(null)} title="Cancelar"
+                            className="text-gray-400 hover:text-gray-700 px-1">×</button>
+                        </span>
+                      ) : s.finReal ? (
+                        <span className="flex items-center gap-1.5">{fmt(s.finReal)} <DesvioBadge dias={s.desvioDias} /></span>
+                      ) : s.avance_pct >= 100 ? (
+                        <button type="button" onClick={() => setCerrando({ id: s.id, fecha: s.fin })}
+                          className="text-[11px] text-[#389fe0] hover:underline">+ registrar</button>
+                      ) : <span className="text-gray-300">—</span>}
+                    </td>
                     <td className="px-2 py-2.5">
-                      <select value={s.avance_pct} onChange={e => avanceRapido(s, Number(e.target.value))} disabled={isPending}
+                      <select value={cerrando?.id === s.id ? 100 : s.avance_pct} onChange={e => avanceRapido(s, Number(e.target.value))} disabled={isPending}
                         className="rounded-lg border border-gray-200 px-1.5 py-1 text-xs bg-white tabular-nums">
                         {Array.from(new Set([0, 10, 25, 50, 75, 90, 100, s.avance_pct])).sort((a, b) => a - b).map(v => (
                           <option key={v} value={v}>{v}%</option>
@@ -472,6 +684,7 @@ export default function GanttTab({
               {(['terminada', 'en_curso', 'atrasada', 'pendiente'] as const).map(k => (
                 <span key={k} className="flex items-center gap-1"><span className={`w-3 h-2 rounded-sm ${ESTADO_BAR[k].fill}`} />{ESTADO_BAR[k].label}</span>
               ))}
+              <span className="flex items-center gap-1"><span className="w-3 h-2 rounded-sm bg-red-400/80" />Atraso real</span>
               <span className="flex items-center gap-1"><span className="w-0.5 h-3 bg-[#389fe0]" />Hoy</span>
               {fechaTermino && <span className="flex items-center gap-1"><span className="w-0.5 h-3 bg-red-500" />Término</span>}
             </div>
@@ -517,6 +730,7 @@ export default function GanttTab({
                 {sched.map(s => {
                   const a = idxDe(s.inicio), b = idxDe(s.fin);
                   const st = ESTADO_BAR[s.estado];
+                  const r = s.finReal ? idxDe(s.finReal) : null;   // término real
                   return (
                     <div key={s.id} onClick={e => abrirDesdeGrafico(s.id, e)}
                       className={`relative h-8 border-b border-gray-50 cursor-pointer ${chartEditId === s.id ? 'bg-blue-50/70' : 'hover:bg-gray-50/70'}`}>
@@ -525,9 +739,15 @@ export default function GanttTab({
                       </div>
                       <div className={`absolute top-2 h-4 rounded ${st.bar} overflow-hidden ${chartEditId === s.id ? 'ring-2 ring-[#389fe0] ring-offset-1' : ''}`}
                         style={{ left: a * W + 1, width: (b - a + 1) * W - 2 }}
-                        title={`${s.nombre}: ${fmt(s.inicio)} → ${fmt(s.fin)} · ${s.duracion_dias} días hábiles · ${s.avance_pct}%`}>
-                        <div className={`h-full ${st.fill}`} style={{ width: `${s.avance_pct}%` }} />
+                        title={`${s.nombre}: ${fmt(s.inicio)} → ${fmt(s.fin)} · ${s.duracion_dias} días hábiles · ${s.avance_pct}%${s.finReal ? ` · real ${fmt(s.finReal)}` : ''}`}>
+                        <div className={`h-full ${st.fill}`} style={{ width: r !== null && r < b ? `${((r - a + 1) / (b - a + 1)) * 100}%` : `${s.avance_pct}%` }} />
                       </div>
+                      {r !== null && r > b && (
+                        <div className="absolute top-2 h-4 rounded-r bg-red-400/80 pointer-events-none"
+                          style={{ left: (b + 1) * W - 1, width: (r - b) * W - 1,
+                            backgroundImage: 'repeating-linear-gradient(45deg, transparent 0 3px, rgba(255,255,255,.45) 3px 6px)' }}
+                          title={`Atraso real: ${s.desvioDias} días hábiles`} />
+                      )}
                     </div>
                   );
                 })}
@@ -556,13 +776,15 @@ export default function GanttTab({
                   <button type="button" onClick={() => setChartEditId(null)} title="Cerrar"
                     className="text-gray-400 hover:text-gray-700 text-lg leading-none px-1">×</button>
                 </div>
-              <form key={`${s.id}-${s.nombre}-${s.duracion_dias}-${s.avance_pct}-${s.responsable}-${s.paralela}-${s.notas}`} onSubmit={e => submit(e, s.id)}
+              <form key={`${s.id}-${s.nombre}-${s.duracion_dias}-${s.avance_pct}-${s.responsable}-${s.paralela}-${s.notas}-${s.fin_real}-${pesos[idx]}`} onSubmit={e => submit(e, s.id)}
                 className="px-4 py-3 grid grid-cols-2 gap-3 max-h-[70vh] overflow-y-auto">
                 <p className="col-span-2 text-xs text-gray-600">
                   {fmt(s.inicio)} → {fmt(s.fin)} · <span className={ESTADO_BAR[s.estado].cls}>{ESTADO_BAR[s.estado].label}</span>
                   {s.atrasoDias > 0 && <span className="text-red-600"> ({s.atrasoDias} días hábiles de atraso)</span>}
+                  {s.finReal && <> · real {fmt(s.finReal)} <DesvioBadge dias={s.desvioDias} /></>}
                 </p>
-                <StageFields stage={s} sugerencias={sugerenciasResp} esPrimera={idx === 0} compacto inicioAuto={inicioAutomatico(idx)} />
+                <StageFields stage={s} sugerencias={sugerenciasResp} esPrimera={idx === 0} compacto inicioAuto={inicioAutomatico(idx)}
+                  finPlan={s.fin} inicio={s.inicio} pesoActual={Math.round(pesos[idx] * 1000) / 10} />
                 {error && <p className="col-span-2 text-xs text-red-600">{error}</p>}
                 <div className="col-span-2 flex flex-wrap gap-2">
                   <button type="submit" disabled={isPending}

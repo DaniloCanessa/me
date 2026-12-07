@@ -4,13 +4,14 @@ import { useState, useTransition, useEffect, useRef, Fragment } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   updateProject, upsertProjectItem, deleteProjectItem,
-  addProjectCost, deleteProjectCost,
+  addProjectCost, deleteProjectCost, updateProjectCostApproval,
   reimportItemsFromQuote, importCostsAsPurchases,
   addProjectPayment, deleteProjectPayment, removePaymentInvoice,
   addProjectPurchase, updateProjectPurchase, deleteProjectPurchase, addMultiPurchaseInvoice,
 } from '../actions';
-import type { ProjectRow, ProjectItem, ProjectCost, ProjectPayment, ProjectPurchase, ProjectStage } from '@/lib/db/projects';
-import { COMISION_TARJETA_PCT_DEFAULT } from '@/lib/quote-terms';
+import type { ProjectRow, ProjectItem, ProjectCost, ProjectPayment, ProjectPurchase, ProjectStage, AprobacionCosto } from '@/lib/db/projects';
+import { COMISION_TARJETA_PCT_DEFAULT, totalConTarjeta, totalesVenta } from '@/lib/quote-terms';
+import { costoConIva, costoSinIva, resumenCobro, comisionDePago, APROBACION_LABELS, APROBACION_CORTA, MOTIVO_LABELS } from '@/lib/project-money';
 import PaymentInvoiceForm from './PaymentInvoiceForm';
 import EditPaymentModal from './EditPaymentModal';
 import AnticipoInvoiceForm from './AnticipoInvoiceForm';
@@ -63,7 +64,7 @@ const METODO_LABELS: Record<string, string> = {
 
 type Tab = 'resumen' | 'gantt' | 'items' | 'compras' | 'costos' | 'pagos' | 'cuenta' | 'cotizacion';
 
-type QuoteItem = { id: string; description: string; quantity: number; unit_price_clp: number; costo_proveedor_clp: number; total_clp: number };
+type QuoteItem = { id: string; description: string; quantity: number; unit_price_clp: number; costo_proveedor_clp: number; total_clp: number; discount_percent: number };
 
 // ─── AvanceBadge ──────────────────────────────────────────────────────────────
 
@@ -351,7 +352,13 @@ export default function ProjectDetail({
   const [editingPayment, setEditingPayment] = useState<ProjectPayment | null>(null);
   const [anticipoInvoiceFor, setAnticipoInvoiceFor] = useState<string | null>(null);
   const [paymentError, setPaymentError]     = useState<string | null>(null);
-  const [nuevoMetodo, setNuevoMetodo]       = useState('transferencia');
+  const esTarjeta = project.forma_pago === 'tarjeta';
+  // % acordado al crear el proyecto; si no quedó guardado, el vigente.
+  const pctTarjeta = project.comision_tarjeta_pct ?? comisionTarjetaPct;
+  const [nuevoMetodo, setNuevoMetodo]       = useState(esTarjeta ? 'credito' : 'transferencia');
+  const [aprobNuevo, setAprobNuevo]         = useState<AprobacionCosto>('pendiente');
+  const [cobroNuevo, setCobroNuevo]         = useState('');
+  const [costError, setCostError]           = useState<string | null>(null);
   const [showGlobalAdd, setShowGlobalAdd]   = useState(false);
   const [addingForItem, setAddingForItem]   = useState<string | null>(null);
   const [expandedItems, setExpandedItems]   = useState<Set<string>>(new Set());
@@ -374,7 +381,7 @@ export default function ProjectDetail({
   const [saved, setSaved] = useState(false);
 
   // Sincronizar estado local cuando el servidor actualiza (router.refresh)
-  const _costIds     = initCosts.map(c => c.id).join(',');
+  const _costIds     = initCosts.map(c => [c.id, c.aprobacion_cliente, c.cobro_clp].join('|')).join(',');
   // Incluye los campos editables y la factura: al editar o adjuntar, los IDs no cambian.
   const _paymentIds  = initPayments.map(p => [p.id, p.monto_clp, p.fecha, p.metodo, p.referencia, p.notas, p.comision_clp, p.factura?.id].join('|')).join(',');
   const _purchaseIds = initPurchases.map(p => p.id).join(',');
@@ -395,13 +402,19 @@ export default function ProjectDetail({
 
   // ── Financiero ──────────────────────────────────────────────────────────────
   const IVA            = 1.19;
-  const revenue        = items.reduce((s, i) => s + i.total_clp, 0);         // c/IVA
+  // Lo que paga el cliente: mismo cálculo que el PDF "Estado de cuenta" (lib/project-money).
+  // Cotización (neto → IVA → total) + adicionales aprobados + recargo si es con tarjeta.
+  const cobro          = resumenCobro({ items, costs, payments, formaPago: project.forma_pago, pctTarjeta });
+  const revenueItems   = cobro.cotizacion.total;                              // c/IVA, lo cotizado
+  const extrasCobro    = cobro.extrasCobro;                                   // c/IVA, adicionales aprobados
+  const revenueBase    = cobro.totalContado;                                  // c/IVA, precio contado
+  const revenue        = cobro.total;                                         // c/IVA, lo que paga el cliente
+  const recargoTarjeta = cobro.recargo;
   const costBase       = items.reduce((s, i) => s + i.costo_proveedor_clp * i.quantity, 0); // net
-  const costExtra      = costs.reduce((s, c) => {
-    const esCosteExistente = c.con_iva === undefined;
-    const conIva = esCosteExistente ? false : c.con_iva;
-    return s + (conIva ? c.monto_clp : Math.round(c.monto_clp * 1.19));
-  }, 0); // con IVA
+  // Todos los costos adicionales son costo nuestro; los aprobados se compensan con extrasCobro.
+  const costExtra      = costs.reduce((s, c) => s + costoConIva(c), 0); // con IVA
+  const costosPendientes = costs.filter(c => c.aprobacion_cliente === 'pendiente');
+  const costExtraAsumido = costs.filter(c => c.aprobacion_cliente !== 'aprobado').reduce((s, c) => s + costoConIva(c), 0);
   // Monto de una compra con IVA: si con_iva ya viene incluido se usa tal cual; si no, se aplica ×1.19
   const purchaseConIva = (p: ProjectPurchase) => (p.con_iva ? p.monto_clp : Math.round(p.monto_clp * 1.19));
   const purchaseSinIva = (p: ProjectPurchase) => (p.con_iva ? Math.round(p.monto_clp / 1.19) : p.monto_clp);
@@ -424,11 +437,19 @@ export default function ProjectDetail({
   const facturaDeAnticipo = new Map(
     purchases.filter(p => p.settles_anticipo_id).map(p => [p.settles_anticipo_id as string, p]),
   );
-  const totalCobrado   = payments.reduce((s, p) => s + p.monto_clp, 0);      // c/IVA, lo recibido en la cuenta
-  const totalComision  = payments.reduce((s, p) => s + (p.comision_clp ?? 0), 0);
+  const totalDepositado = payments.reduce((s, p) => s + p.monto_clp, 0);    // c/IVA, lo recibido en la cuenta
+  const totalComision  = payments.reduce((s, p) => s + (p.comision_clp ?? 0), 0); // solo la real
+  // Cobrado = lo que pagó el cliente (depósito + comisión que retuvo Transbank)
+  const totalCobrado   = cobro.totalPagado;
   const totalFacturado = payments.reduce((s, p) => s + (p.factura?.estado === 'anulada' ? 0 : (p.factura?.total_clp ?? 0)), 0);
   const totalFacturadoNeto = payments.reduce((s, p) => s + (p.factura?.estado === 'anulada' ? 0 : (p.factura?.neto_clp ?? 0)), 0);
   const porCobrar      = revenue - totalCobrado;
+  // Comisión como costo: la de los pagos hechos + la que vendrá en lo que falta cobrar.
+  const factorTarjeta  = 1 + (pctTarjeta / 100) * 1.19;
+  const comisionPagos  = payments.reduce((s, p) => s + comisionDePago(p, pctTarjeta), 0);
+  const comisionFutura = esTarjeta && porCobrar > 0 ? Math.round(porCobrar - porCobrar / factorTarjeta) : 0;
+  const comisionCosto  = comisionPagos + comisionFutura;                     // c/IVA
+  const comisionCostoSinIva = Math.round(comisionCosto / IVA);
   const cobradoPct     = revenue > 0 ? (totalCobrado / revenue) * 100 : 0;
   const compradoPct    = costBase > 0 ? (totalComprado / (costBase * IVA)) * 100 : 0;
 
@@ -436,21 +457,17 @@ export default function ProjectDetail({
   const costBaseIva    = Math.round(costBase * IVA);
   const costExtraIva   = costExtra;                      // ya calculado c/IVA
   const compradoIva    = totalComprado;
-  const profitIva      = revenue - costBaseIva - costExtraIva;
+  const profitIva      = revenue - costBaseIva - costExtraIva - comisionCosto;
   const marginIvaPct   = revenue > 0 ? (profitIva / revenue) * 100 : 0;
 
   // Sin IVA
   const revenueSinIva  = Math.round(revenue / IVA);
   const costBaseSinIva = costBase;
-  const costExtraSinIva= costs.reduce((s, c) => {
-    const esCosteExistente = c.con_iva === undefined;
-    const conIva = esCosteExistente ? false : c.con_iva;
-    return s + (conIva ? Math.round(c.monto_clp / 1.19) : c.monto_clp);
-  }, 0); // neto
+  const costExtraSinIva= costs.reduce((s, c) => s + costoSinIva(c), 0); // neto
   const compradoSinIva = purchases.filter(countsInCaja).reduce((s, p) => s + purchaseSinIva(p), 0);
   const avanceTotalBruto = costBase > 0 ? (compradoSinIva / costBase) * 100 : 0;
   const avanceTotalPct = avanceTotalBruto > 100.5 ? avanceTotalBruto : Math.min(avanceTotalBruto >= 99.5 ? 100 : avanceTotalBruto, 100);
-  const profitSinIva   = revenueSinIva - costBaseSinIva - costExtraSinIva;
+  const profitSinIva   = revenueSinIva - costBaseSinIva - costExtraSinIva - comisionCostoSinIva;
   const marginSinIvaPct= revenueSinIva > 0 ? (profitSinIva / revenueSinIva) * 100 : 0;
   const cobradoSinIva  = Math.round(totalCobrado / IVA);
   const porCobrarSinIva= Math.round(porCobrar / IVA);
@@ -541,6 +558,12 @@ export default function ProjectDetail({
     // Agregar valores calculados al FormData
     fd.set('monto_clp', String(montoFinal));
     fd.set('con_iva', String(conIvaFinal));
+    const costoIva = conIvaFinal ? montoFinal : Math.round(montoFinal * 1.19);
+    const cobroFinal = aprobNuevo === 'aprobado'
+      ? (cobroNuevo.trim() === '' ? costoIva : Math.round(parseFloat(cobroNuevo) || 0))
+      : null;
+    fd.set('aprobacion_cliente', aprobNuevo);
+    if (cobroFinal != null) fd.set('cobro_clp', String(cobroFinal)); else fd.delete('cobro_clp');
 
     const optimistic: ProjectCost = {
       id:          `temp-${Date.now()}`,
@@ -551,22 +574,44 @@ export default function ProjectDetail({
       categoria:   (fd.get('categoria') as string) || 'otro',
       notas:       (fd.get('notas') as string) || null,
       created_at:  new Date().toISOString(),
+      aprobacion_cliente: aprobNuevo,
+      cobro_clp:   cobroFinal,
+      motivo:      ((fd.get('motivo') as string) || null) as ProjectCost['motivo'],
     };
 
     setCosts(prev => [...prev, optimistic]);
     setShowAddCost(false);
+    setCostError(null);
     form.reset();
     // Limpiar estado local
     setCostSinIva(0);
     setCostConIva(0);
     setLastCostField('sin_iva');
+    setAprobNuevo('pendiente');
+    setCobroNuevo('');
 
     startCost(async () => {
       const res = await addProjectCost(project.id, fd);
       if (res?.error) {
         setCosts(prev => prev.filter(c => c.id !== optimistic.id));
+        setCostError(res.error);
         return;
       }
+      router.refresh();
+    });
+  }
+
+  // Cambia la aprobación de un costo. Al aprobar sin monto propio se cobra lo que costó.
+  function handleCostApproval(cost: ProjectCost, aprobacion: AprobacionCosto, cobro?: number | null) {
+    const cobroFinal = aprobacion === 'aprobado'
+      ? (cobro !== undefined ? cobro : (cost.cobro_clp ?? costoConIva(cost)))
+      : (cost.cobro_clp ?? null);
+    const prev = costs;
+    setCosts(cs => cs.map(c => c.id === cost.id ? { ...c, aprobacion_cliente: aprobacion, cobro_clp: cobroFinal } : c));
+    setCostError(null);
+    startCost(async () => {
+      const res = await updateProjectCostApproval(project.id, cost.id, aprobacion, cobroFinal);
+      if (res?.error) { setCosts(prev); setCostError(res.error); return; }
       router.refresh();
     });
   }
@@ -901,23 +946,36 @@ export default function ProjectDetail({
                     {project.quote_number}
                   </a>
                 )}
+                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+                  esTarjeta ? 'bg-purple-50 text-purple-700' : project.forma_pago === 'contado' ? 'bg-gray-100 text-gray-600' : 'bg-amber-50 text-amber-700'
+                }`} title="Se cambia en Resumen → Datos del proyecto">
+                  {esTarjeta ? '💳 Pago con tarjeta' : project.forma_pago === 'contado' ? '💵 Pago contado' : 'Forma de pago sin definir'}
+                </span>
               </div>
             </div>
-            <span className={`px-3 py-1 rounded-full text-xs font-medium ${ESTADO_COLORS[project.estado]}`}>
-              {ESTADO_LABELS[project.estado]}
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <a href={`/api/admin/projects/${project.id}/estado-cuenta`}
+                title="PDF para el cliente: valor del proyecto, pagos recibidos y saldo a pagar"
+                className="border border-[#389fe0] text-[#1d65c5] hover:bg-[#389fe0]/10 px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors">
+                📄 Estado de cuenta (PDF)
+              </a>
+              <span className={`px-3 py-1 rounded-full text-xs font-medium ${ESTADO_COLORS[project.estado]}`}>
+                {ESTADO_LABELS[project.estado]}
+              </span>
+            </div>
           </div>
         </div>
       </div>
 
       {/* ── KPIs financieros ───────────────────────────────────────────────── */}
       <div className="bg-white border-b border-gray-100 px-4 sm:px-6 py-4">
-        <div className="max-w-screen-2xl mx-auto grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4">
+        <div className={`max-w-screen-2xl mx-auto grid grid-cols-2 sm:grid-cols-4 ${comisionCosto > 0 ? 'lg:grid-cols-9' : 'lg:grid-cols-8'} gap-4`}>
           {([
             { label: 'Ingresos',           ci: revenue,       si: revenueSinIva,  isPct: false, color: 'text-gray-900' },
             { label: 'Costo cotizado',     ci: costBaseIva,   si: costBaseSinIva, isPct: false, color: 'text-gray-500' },
             { label: 'Comprado real',      ci: compradoIva,   si: compradoSinIva, isPct: false, color: compradoPct > 100 ? 'text-red-600' : 'text-emerald-700' },
             { label: 'Costos adicionales', ci: costExtraIva,  si: costExtraSinIva,isPct: false, color: 'text-red-600' },
+            ...(comisionCosto > 0 ? [{ label: 'Comisión Transbank', ci: comisionCosto, si: comisionCostoSinIva, isPct: false, color: 'text-red-600' }] : []),
             { label: 'Utilidad bruta',     ci: profitIva,     si: profitSinIva,   isPct: false, color: profitIva >= 0 ? 'text-green-700' : 'text-red-600' },
             { label: 'Margen',             ci: marginIvaPct,  si: marginSinIvaPct,isPct: true,  color: marginIvaPct >= 0 ? 'text-green-700' : 'text-red-600' },
             { label: 'Cobrado',            ci: totalCobrado,  si: cobradoSinIva,  isPct: false, color: 'text-[#1d65c5]' },
@@ -954,6 +1012,23 @@ export default function ProjectDetail({
               </div>
               <span className="text-xs text-gray-400 shrink-0 w-36 text-right">{compradoPct.toFixed(0)}% compras ejecutadas</span>
             </div>
+          )}
+          {esTarjeta && revenue > 0 && (
+            <p className="text-xs text-purple-700">
+              💳 Pago con tarjeta: Ingresos = <b className="tabular-nums">{clp(revenue)}</b> = precio contado {clp(revenueBase)} + recargo Transbank {clp(recargoTarjeta)} ({pctTarjeta.toFixed(2).replace('.', ',')}% + IVA).
+              La comisión que cobra Transbank se resta como costo{comisionFutura > 0 ? ' (estimada para lo que falta cobrar)' : ''}.
+            </p>
+          )}
+          {extrasCobro > 0 && (
+            <p className="text-xs text-gray-500">
+              Ingresos incluyen <b className="tabular-nums">{clp(extrasCobro)}</b> de costos adicionales aprobados por el cliente.
+            </p>
+          )}
+          {costosPendientes.length > 0 && (
+            <button type="button" onClick={() => setTab('costos')} className="text-left text-xs text-amber-700 hover:underline">
+              ⏳ {costosPendientes.length} costo{costosPendientes.length === 1 ? '' : 's'} adicional{costosPendientes.length === 1 ? '' : 'es'} pendiente{costosPendientes.length === 1 ? '' : 's'} de aprobación del cliente
+              ({clp(costosPendientes.reduce((s, c) => s + costoConIva(c), 0))}): por ahora restan de la utilidad.
+            </button>
           )}
         </div>
       </div>
@@ -1032,6 +1107,15 @@ export default function ProjectDetail({
                   {Object.entries(ESTADO_LABELS).map(([val, label]) => (
                     <option key={val} value={val}>{label}</option>
                   ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs text-gray-500 mb-1 block">Forma de pago del cliente</label>
+                <select name="forma_pago" defaultValue={project.forma_pago ?? ''}
+                  className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white">
+                  {!project.forma_pago && <option value="">Sin definir</option>}
+                  <option value="contado">Contado (transferencia, efectivo o cheque)</option>
+                  <option value="tarjeta">Tarjeta (con recargo Transbank)</option>
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-4">
@@ -1115,7 +1199,7 @@ export default function ProjectDetail({
               {items.length > 0 && (
                 <div className="px-5 py-3 border-t border-gray-100 flex justify-end gap-6 text-sm">
                   <span className="text-gray-400">Subtotal ingresos:</span>
-                  <span className="font-bold text-gray-900">{clp(revenue)}</span>
+                  <span className="font-bold text-gray-900">{clp(revenueItems)}</span>
                 </div>
               )}
             </div>
@@ -1854,6 +1938,51 @@ export default function ProjectDetail({
                         ))}
                       </select>
                     </div>
+                    <div>
+                      <label className="text-xs text-gray-500 mb-1 block">Motivo</label>
+                      <select name="motivo" defaultValue=""
+                        className="w-full rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0] bg-white">
+                        <option value="">—</option>
+                        {Object.entries(MOTIVO_LABELS).map(([val, label]) => (
+                          <option key={val} value={val}>{label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="col-span-3 sm:col-span-2">
+                      <label className="text-xs text-gray-500 mb-1 block">¿Lo aprueba el cliente?</label>
+                      <div className="flex flex-wrap gap-2">
+                        {(['pendiente', 'aprobado', 'rechazado'] as AprobacionCosto[]).map(a => (
+                          <button key={a} type="button" onClick={() => setAprobNuevo(a)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                              aprobNuevo === a
+                                ? a === 'aprobado' ? 'bg-green-600 border-green-600 text-white'
+                                  : a === 'rechazado' ? 'bg-red-500 border-red-500 text-white'
+                                  : 'bg-amber-500 border-amber-500 text-white'
+                                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                            }`}>
+                            {APROBACION_LABELS[a]}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {aprobNuevo === 'aprobado' && (
+                      <div className="col-span-3">
+                        <label className="text-xs text-gray-500 mb-1 block">Monto a cobrar al cliente (con IVA)</label>
+                        <input type="number" min={0} value={cobroNuevo} onChange={e => setCobroNuevo(e.target.value)}
+                          placeholder={costConIva > 0 ? String(costConIva) : 'Igual al costo con IVA'}
+                          className="w-full sm:w-64 rounded-xl border border-gray-200 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
+                        <p className="text-xs text-gray-400 mt-1">
+                          Vacío = se cobra lo que costó{costConIva > 0 ? ` (${clp(costConIva)})` : ''}. Puedes agregarle margen.
+                          {esTarjeta && ' Si paga con tarjeta, se le suma el recargo Transbank.'}
+                        </p>
+                      </div>
+                    )}
+                    {aprobNuevo === 'rechazado' && (
+                      <p className="col-span-3 text-xs text-red-600">No se le cobra al cliente: el costo baja la utilidad del proyecto.</p>
+                    )}
+                    {aprobNuevo === 'pendiente' && (
+                      <p className="col-span-3 text-xs text-amber-700">Mientras esté pendiente no se cobra y resta de la utilidad. Cámbialo en la tabla cuando el cliente responda.</p>
+                    )}
                     <div className="col-span-3">
                       <label className="text-xs text-gray-500 mb-1 block">Notas (opcional)</label>
                       <input name="notas" placeholder="Descripción adicional"
@@ -1870,6 +1999,8 @@ export default function ProjectDetail({
                       setCostSinIva(0);
                       setCostConIva(0);
                       setLastCostField('sin_iva');
+                      setAprobNuevo('pendiente');
+                      setCobroNuevo('');
                     }}
                       className="border border-gray-200 text-gray-500 hover:bg-gray-50 px-4 py-2 rounded-xl text-sm transition-colors">
                       Cancelar
@@ -1878,29 +2009,39 @@ export default function ProjectDetail({
                 </form>
               )}
 
+              {costError && (
+                <p className="px-5 py-2 text-xs text-red-600 bg-red-50 border-b border-red-100">{costError}</p>
+              )}
+
               {costs.length === 0 ? (
                 <p className="text-sm text-gray-400 text-center py-10">Sin costos adicionales registrados.</p>
               ) : (
-                <div className="overflow-x-auto"><table className="w-full text-sm min-w-[620px]">
+                <div className="overflow-x-auto"><table className="w-full text-sm min-w-[980px]">
                   <thead>
                     <tr className="bg-gray-50 border-b border-gray-100 text-xs text-gray-500">
                       <th className="text-left px-4 py-2 font-medium">Descripción</th>
-                      <th className="text-left px-4 py-2 font-medium">Categoría</th>
+                      <th className="text-left px-4 py-2 font-medium">Categoría / motivo</th>
                       <th className="text-left px-4 py-2 font-medium">Notas</th>
                       <th className="text-center px-4 py-2 font-medium">IVA</th>
-                      <th className="text-right px-4 py-2 font-medium">Monto</th>
+                      <th className="text-right px-4 py-2 font-medium">Costo</th>
+                      <th className="text-left px-4 py-2 font-medium">Cliente</th>
+                      <th className="text-right px-4 py-2 font-medium">Se cobra</th>
                       <th className="px-4 py-2"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {costs.map(cost => {
-                      const esCosteExistente = cost.con_iva === undefined;
-                      const conIva = esCosteExistente ? false : cost.con_iva;
-                      const montoConIva = conIva ? cost.monto_clp : Math.round(cost.monto_clp * 1.19);
+                      const conIva = cost.con_iva;
+                      const montoConIva = costoConIva(cost);
+                      const aprob = cost.aprobacion_cliente;
+                      const temp = cost.id.startsWith('temp-');
                       return (
-                        <tr key={cost.id} className="border-b border-gray-50 hover:bg-gray-50/50">
+                        <tr key={cost.id} className="border-b border-gray-50 hover:bg-gray-50/50 align-top">
                           <td className="px-4 py-3 text-gray-800">{cost.descripcion}</td>
-                          <td className="px-4 py-3 text-xs text-gray-500">{CATEGORIA_LABELS[cost.categoria] ?? cost.categoria}</td>
+                          <td className="px-4 py-3 text-xs text-gray-500">
+                            {CATEGORIA_LABELS[cost.categoria] ?? cost.categoria}
+                            {cost.motivo && <span className="block text-gray-400">{MOTIVO_LABELS[cost.motivo]}</span>}
+                          </td>
                           <td className="px-4 py-3 text-xs text-gray-400">{cost.notas ?? '—'}</td>
                           <td className="px-4 py-3 text-center">
                             <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${
@@ -1920,6 +2061,38 @@ export default function ProjectDetail({
                             )}
                           </td>
                           <td className="px-4 py-3">
+                            {aprob ? (
+                              <select value={aprob} disabled={temp || isCostPending}
+                                onChange={e => handleCostApproval(cost, e.target.value as AprobacionCosto)}
+                                className={`rounded-lg border px-2 py-1 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-[#389fe0] ${
+                                  aprob === 'aprobado' ? 'border-green-200 bg-green-50 text-green-700'
+                                  : aprob === 'rechazado' ? 'border-red-200 bg-red-50 text-red-600'
+                                  : 'border-amber-200 bg-amber-50 text-amber-700'
+                                }`}>
+                                {(['pendiente', 'aprobado', 'rechazado'] as AprobacionCosto[]).map(a => (
+                                  <option key={a} value={a}>{APROBACION_CORTA[a]}</option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="text-xs text-gray-400" title="Falta correr supabase/proyecto_forma_pago_costos_aprobacion.sql">—</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            {aprob === 'aprobado' ? (
+                              <input type="number" min={0} key={`${cost.id}-${cost.cobro_clp}`}
+                                defaultValue={cost.cobro_clp ?? montoConIva} disabled={temp || isCostPending}
+                                onBlur={e => {
+                                  const v = Math.round(parseFloat(e.target.value));
+                                  if (!Number.isFinite(v) || v < 0) { e.target.value = String(cost.cobro_clp ?? montoConIva); return; }
+                                  if (v !== (cost.cobro_clp ?? montoConIva)) handleCostApproval(cost, 'aprobado', v);
+                                }}
+                                title="Monto con IVA que paga el cliente"
+                                className="w-28 rounded-lg border border-gray-200 px-2 py-1 text-right text-sm font-semibold text-green-700 tabular-nums focus:outline-none focus:ring-2 focus:ring-[#389fe0]" />
+                            ) : (
+                              <span className="text-xs text-gray-300">—</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
                             <button onClick={() => handleDeleteCost(cost)}
                               className="text-xs text-red-400 hover:underline">Eliminar</button>
                           </td>
@@ -1929,8 +2102,20 @@ export default function ProjectDetail({
                   </tbody>
                   <tfoot>
                     <tr className="border-t border-gray-200 bg-red-50/30">
-                      <td colSpan={4} className="px-4 py-3 text-sm text-gray-500 font-medium">Total costos adicionales</td>
+                      <td colSpan={4} className="px-4 py-3 text-sm text-gray-500 font-medium">
+                        Total costos adicionales
+                        <span className="block text-xs font-normal text-gray-400">
+                          Lo asumimos (no aprobado o pendiente): {clp(costExtraAsumido)}
+                        </span>
+                      </td>
                       <td className="px-4 py-3 text-right font-bold text-red-600">{clp(costExtra)}</td>
+                      <td className="px-4 py-3 text-xs text-gray-500">Se cobra al cliente</td>
+                      <td className="px-4 py-3 text-right font-bold text-green-700 tabular-nums">
+                        {clp(extrasCobro)}
+                        {esTarjeta && extrasCobro > 0 && (
+                          <span className="block text-xs font-normal text-gray-400">con tarjeta {clp(totalConTarjeta(extrasCobro, pctTarjeta))}</span>
+                        )}
+                      </td>
                       <td></td>
                     </tr>
                   </tfoot>
@@ -1957,8 +2142,12 @@ export default function ProjectDetail({
             <div className="bg-white rounded-2xl border border-gray-100 overflow-hidden">
               <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
                 <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Pagos recibidos</p>
-                <button onClick={() => setShowAddPayment(v => !v)}
-                  className="text-xs text-[#389fe0] hover:underline font-medium">+ Registrar pago</button>
+                <div className="flex items-center gap-4">
+                  <a href={`/api/admin/projects/${project.id}/estado-cuenta`}
+                    className="text-xs text-[#389fe0] hover:underline font-medium">📄 Estado de cuenta (PDF)</a>
+                  <button onClick={() => setShowAddPayment(v => !v)}
+                    className="text-xs text-[#389fe0] hover:underline font-medium">+ Registrar pago</button>
+                </div>
               </div>
 
               {showAddPayment && (
@@ -2122,12 +2311,19 @@ export default function ProjectDetail({
                       <td className="px-4 py-3 text-right text-xs font-semibold text-amber-700 tabular-nums">
                         {totalComision > 0 ? clp(totalComision) : ''}
                       </td>
-                      <td className="px-4 py-3 text-right font-bold text-[#1d65c5] tabular-nums">{clp(totalCobrado)}</td>
+                      <td className="px-4 py-3 text-right font-bold text-[#1d65c5] tabular-nums">{clp(totalDepositado)}</td>
                       <td></td>
                     </tr>
                     {porCobrar > 0 && (
                       <tr className="bg-amber-50/40">
-                        <td colSpan={5} className="px-4 py-3 text-sm text-amber-700 font-medium">Por cobrar</td>
+                        <td colSpan={5} className="px-4 py-3 text-sm text-amber-700 font-medium">
+                          Por cobrar
+                          {esTarjeta && (
+                            <span className="block text-xs font-normal">
+                              Lo que le falta pagar al cliente con tarjeta (incluye recargo Transbank)
+                            </span>
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-right font-bold text-amber-700 tabular-nums">{clp(porCobrar)}</td>
                         <td></td>
                       </tr>
@@ -2202,13 +2398,11 @@ export default function ProjectDetail({
             ...costs.filter(c => !c.id.startsWith('temp-')).map(c => {
               // Para costos nuevos: usar el campo con_iva
               // Para costos existentes: asumir que son sin IVA
-              const esCosteExistente = c.con_iva === undefined;
-              const conIva = esCosteExistente ? false : c.con_iva;
-              const montoConIva = conIva ? c.monto_clp : Math.round(c.monto_clp * 1.19);
+              const montoConIva = costoConIva(c);
 
               return {
                 id: c.id, fecha: c.created_at.slice(0, 10),
-                concepto: c.descripcion,
+                concepto: `${c.descripcion}${c.aprobacion_cliente ? ` · ${APROBACION_CORTA[c.aprobacion_cliente]}` : ''}`,
                 tipo: 'gasto' as const,
                 badge: CATEGORIA_LABELS[c.categoria] ?? c.categoria,
                 badgeColor: 'bg-red-50 text-red-600',
@@ -2218,8 +2412,9 @@ export default function ProjectDetail({
           ].sort((a, b) => a.fecha.localeCompare(b.fecha));
 
           const totalGastado  = totalComprado + costExtra;
-          const resultadoReal = totalCobrado - totalGastado;
-          const margenRealPct = totalCobrado > 0 ? (resultadoReal / totalCobrado) * 100 : 0;
+          // Caja real: lo depositado en la cuenta menos lo gastado.
+          const resultadoReal = totalDepositado - totalGastado;
+          const margenRealPct = totalDepositado > 0 ? (resultadoReal / totalDepositado) * 100 : 0;
 
           return (
             <div className="flex flex-col gap-4">
@@ -2227,7 +2422,7 @@ export default function ProjectDetail({
               {/* KPIs */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                 {[
-                  { label: 'Cobrado',      value: clp(totalCobrado),   sub: `${cobradoPct.toFixed(0)}% de ${clp(revenue)}`,    color: 'text-[#1d65c5]' },
+                  { label: 'Depositado',   value: clp(totalDepositado), sub: `${cobradoPct.toFixed(0)}% cobrado de ${clp(revenue)}`, color: 'text-[#1d65c5]' },
                   { label: 'Gastado',      value: clp(totalGastado),   sub: `${costBase > 0 ? ((totalGastado/costBase)*100).toFixed(0) : 0}% de ${clp(costBase)}`, color: 'text-red-600' },
                   { label: 'Por cobrar',   value: clp(Math.max(0, porCobrar)), sub: '', color: porCobrar > 0 ? 'text-amber-600' : 'text-green-600' },
                   { label: 'Resultado real', value: clp(resultadoReal), sub: `${margenRealPct.toFixed(1)}% margen`, color: resultadoReal >= 0 ? 'text-green-700' : 'text-red-600' },
@@ -2250,7 +2445,11 @@ export default function ProjectDetail({
                 <div className="px-5 py-3 border-b border-dashed border-gray-100 flex items-center justify-between bg-gray-50/60">
                   <div className="flex items-center gap-2">
                     <span className="px-1.5 py-0.5 rounded text-xs font-medium bg-gray-100 text-gray-500">Ref.</span>
-                    <span className="text-sm text-gray-500">Cotización {project.quote_number ?? ''}</span>
+                    <span className="text-sm text-gray-500">
+                      Cotización {project.quote_number ?? ''}
+                      {extrasCobro > 0 && <> {clp(revenueItems)} + adicionales aprobados {clp(extrasCobro)}</>}
+                      {recargoTarjeta > 0 && <> + recargo tarjeta {clp(recargoTarjeta)}</>}
+                    </span>
                   </div>
                   <span className="text-sm font-semibold text-gray-700">{clp(revenue)}</span>
                 </div>
@@ -2312,7 +2511,7 @@ export default function ProjectDetail({
                     <tfoot>
                       <tr className="border-t border-gray-200 bg-gray-50/60">
                         <td colSpan={2} className="px-5 py-3 text-xs font-medium text-gray-500 uppercase tracking-wide">Subtotal</td>
-                        <td className="px-4 py-3 text-right font-bold text-[#1d65c5]">+{clp(totalCobrado)}</td>
+                        <td className="px-4 py-3 text-right font-bold text-[#1d65c5]">+{clp(totalDepositado)}</td>
                         <td className="px-4 py-3 text-right font-bold text-red-600">-{clp(totalGastado)}</td>
                         <td></td>
                       </tr>
@@ -2402,14 +2601,39 @@ export default function ProjectDetail({
                       </tr>
                     ))}
                   </tbody>
-                  <tfoot>
-                    <tr className="border-t border-gray-200 bg-gray-50">
-                      <td colSpan={4} className="px-4 py-3 text-sm text-gray-500 font-medium">Total cotización</td>
-                      <td className="px-4 py-3 text-right font-bold text-gray-900">
-                        {clp(quoteItems.reduce((s, i) => s + i.total_clp, 0))}
-                      </td>
-                    </tr>
-                  </tfoot>
+                  {(() => {
+                    // Mismo cálculo que la cotización y su PDF
+                    const t = totalesVenta(quoteItems);
+                    const conTarjeta = totalConTarjeta(t.total, pctTarjeta);
+                    const elegido = 'bg-[#389fe0]/10';
+                    return (
+                      <tfoot>
+                        <tr className="border-t border-gray-200">
+                          <td colSpan={4} className="px-4 py-2 text-sm text-gray-500">Subtotal neto</td>
+                          <td className="px-4 py-2 text-right text-gray-700 tabular-nums">{clp(t.neto)}</td>
+                        </tr>
+                        <tr>
+                          <td colSpan={4} className="px-4 py-2 text-sm text-gray-500">IVA 19%</td>
+                          <td className="px-4 py-2 text-right text-gray-700 tabular-nums">{clp(t.iva)}</td>
+                        </tr>
+                        <tr className={`border-t border-gray-200 ${!esTarjeta ? elegido : 'bg-gray-50'}`}>
+                          <td colSpan={4} className="px-4 py-3 text-sm text-gray-700 font-medium">
+                            💵 Total pago contado
+                            {project.forma_pago === 'contado' && <span className="ml-2 text-xs text-[#1d65c5] font-semibold">← forma de pago del proyecto</span>}
+                          </td>
+                          <td className="px-4 py-3 text-right font-bold text-gray-900 tabular-nums">{clp(t.total)}</td>
+                        </tr>
+                        <tr className={esTarjeta ? elegido : 'bg-gray-50'}>
+                          <td colSpan={4} className="px-4 py-3 text-sm text-gray-700 font-medium">
+                            💳 Total pago con tarjeta
+                            <span className="ml-1 text-xs font-normal text-gray-400">(recargo Transbank {pctTarjeta.toFixed(2).replace('.', ',')}% + IVA)</span>
+                            {esTarjeta && <span className="ml-2 text-xs text-[#1d65c5] font-semibold">← forma de pago del proyecto</span>}
+                          </td>
+                          <td className="px-4 py-3 text-right font-bold text-gray-900 tabular-nums">{clp(conTarjeta)}</td>
+                        </tr>
+                      </tfoot>
+                    );
+                  })()}
                 </table></div>
               </>
             )}

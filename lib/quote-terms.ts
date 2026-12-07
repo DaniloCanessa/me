@@ -19,3 +19,16 @@ export const COMISION_TARJETA_PCT_DEFAULT = 1.27;
 export function totalConTarjeta(total: number, comisionPct: number): number {
   return Math.round(total * (1 + (comisionPct / 100) * 1.19));
 }
+
+// Totales de una venta (cotización o proyecto), igual que una factura del SII:
+// neto entero, IVA = 19% del neto redondeado y total = neto + IVA. Es la ÚNICA
+// forma de calcularlos: la usan el editor y el PDF de la cotización, la base
+// (quotes.total_clp) y el proyecto, para que todos muestren el mismo número.
+export type LineaVenta = { unit_price_clp: number; quantity: number; discount_percent: number };
+
+export function totalesVenta(lineas: LineaVenta[]): { neto: number; iva: number; total: number } {
+  const neto = Math.round(lineas.reduce(
+    (acc, l) => acc + l.unit_price_clp * l.quantity * (1 - (l.discount_percent ?? 0) / 100), 0));
+  const iva = Math.round(neto * 0.19);
+  return { neto, iva, total: neto + iva };
+}

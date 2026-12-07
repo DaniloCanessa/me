@@ -31,7 +31,7 @@ export async function cargarGantt(projectId: string) {
  * Dirección de la instalación: la del proyecto; si el proyecto no tiene una
  * asignada y el cliente tiene UNA sola instalación, esa.
  */
-async function direccionInstalacion(installationId: string | null, clientId: string): Promise<string | null> {
+export async function direccionInstalacion(installationId: string | null, clientId: string): Promise<string | null> {
   const db = getSupabaseAdmin();
   const q = db.from('installations').select('direccion, comuna, ciudad');
   const { data } = installationId

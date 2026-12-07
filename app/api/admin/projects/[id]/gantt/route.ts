@@ -108,7 +108,9 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     r.getCell(5).value = dateCell(s.inicio); r.getCell(5).numFmt = 'dd-mm-yyyy';
     r.getCell(6).value = dateCell(s.fin);    r.getCell(6).numFmt = 'dd-mm-yyyy';
     r.getCell(7).value = s.avance_pct / 100; r.getCell(7).numFmt = '0%';
-    r.getCell(8).value = ESTADO_LABEL[s.estado] + (s.atrasoDias > 0 ? ` (${s.atrasoDias} d)` : '');
+    const desvio = s.desvioDias === null ? ''
+      : ` · real ${s.finReal!.slice(8, 10)}-${s.finReal!.slice(5, 7)} (${s.desvioDias === 0 ? 'a tiempo' : s.desvioDias > 0 ? `+${s.desvioDias} d` : `−${-s.desvioDias} d`})`;
+    r.getCell(8).value = ESTADO_LABEL[s.estado] + (s.atrasoDias > 0 ? ` (${s.atrasoDias} d)` : '') + desvio;
     r.getCell(8).font = { color: { argb: COLOR[s.estado] } };
 
     // Barra: días hábiles dentro de la etapa; la parte avanzada en color fuerte

@@ -14,13 +14,20 @@ function datos(formData: FormData) {
   const paralela = formData.get('paralela') === 'true' || formData.get('paralela') === 'on';
   const inicioRaw = String(formData.get('inicio_manual') ?? '').trim();
   const inicio_manual = /^\d{4}-\d{2}-\d{2}$/.test(inicioRaw) ? inicioRaw : null;
+  // Término real: solo al 100%. Si no viene, se usa el término planificado.
+  const avancePct = Math.min(100, Math.max(0, avance));
+  const esFecha = (v: FormDataEntryValue | null) => /^\d{4}-\d{2}-\d{2}$/.test(String(v ?? '').trim());
+  const fin_real = avancePct < 100 ? null
+    : esFecha(formData.get('fin_real')) ? String(formData.get('fin_real')).trim()
+    : esFecha(formData.get('fin_plan')) ? String(formData.get('fin_plan')).trim()
+    : null;
   if (!nombre) return { error: 'Ponle un nombre a la etapa' } as const;
   if (duracion < 1 || duracion > 365) return { error: 'La duración va de 1 a 365 días hábiles' } as const;
   return {
     ok: {
-      nombre, responsable, notas, paralela, inicio_manual,
+      nombre, responsable, notas, paralela, inicio_manual, fin_real,
       duracion_dias: duracion,
-      avance_pct: Math.min(100, Math.max(0, avance)),
+      avance_pct: avancePct,
     },
   } as const;
 }
@@ -47,6 +54,14 @@ export async function updateProjectStage(projectId: string, stageId: string, for
     .update({ ...d.ok, updated_at: new Date().toISOString() })
     .eq('id', stageId).eq('project_id', projectId);
   if (error) return { error: error.message };
+  // Peso desde el formulario: solo si cambió respecto del que tenía (peso_actual)
+  const peso = Number(String(formData.get('peso_pct') ?? '').replace(',', '.'));
+  const pesoActual = Number(String(formData.get('peso_actual') ?? '').replace(',', '.'));
+  if (String(formData.get('peso_pct') ?? '').trim() !== '' && Number.isFinite(peso)
+      && !(Number.isFinite(pesoActual) && Math.abs(peso - pesoActual) < 0.05)) {
+    const r = await setStageWeight(projectId, stageId, peso);
+    if (r?.error) return { error: r.error };
+  }
   revalidatePath(`/admin/projects/${projectId}`);
   return { ok: true };
 }
@@ -100,6 +115,40 @@ export async function loadStageTemplate(projectId: string, key: string) {
   if (error) return { error: error.message };
   revalidatePath(`/admin/projects/${projectId}`);
   return { ok: true };
+}
+
+// Guarda los pesos de avance (% del proyecto) de todas las etapas.
+// `pesos` null = volver a ponderar por días hábiles (borra los pesos).
+export async function saveStageWeights(projectId: string, pesos: { id: string; peso: number }[] | null) {
+  const db = getSupabaseAdmin();
+  if (pesos === null) {
+    const { error } = await db.from('project_stages').update({ peso_pct: null }).eq('project_id', projectId);
+    if (error) return { error: error.message };
+    revalidatePath(`/admin/projects/${projectId}`);
+    return { ok: true };
+  }
+  if (pesos.some(p => !Number.isFinite(p.peso) || p.peso < 0 || p.peso > 100)) return { error: 'Cada peso va de 0 a 100%' };
+  const suma = pesos.reduce((s, p) => s + p.peso, 0);
+  if (Math.abs(suma - 100) > 0.05) return { error: `Los pesos deben sumar 100% (suman ${suma.toFixed(1)}%)` };
+  const results = await Promise.all(pesos.map(p =>
+    db.from('project_stages').update({ peso_pct: Math.round(p.peso * 10) / 10 }).eq('id', p.id).eq('project_id', projectId)));
+  const fail = results.find(r => r.error);
+  if (fail?.error) return { error: fail.error.message };
+  revalidatePath(`/admin/projects/${projectId}`);
+  return { ok: true };
+}
+
+// Cambia el peso de una etapa; las demás se reajustan en proporción (suman 100%).
+export async function setStageWeight(projectId: string, stageId: string, pct: number) {
+  if (!Number.isFinite(pct) || pct < 0 || pct > 100) return { error: 'El peso va de 0 a 100%' };
+  const { repartirPesos } = await import('@/lib/gantt');
+  const db = getSupabaseAdmin();
+  const { data: rows, error } = await db.from('project_stages')
+    .select('id, peso_pct, duracion_dias').eq('project_id', projectId)
+    .order('sort_order', { ascending: true }).order('created_at', { ascending: true });
+  if (error) return { error: error.message };
+  const nuevos = repartirPesos((rows ?? []) as { id: string; peso_pct: number | null; duracion_dias: number }[], stageId, pct);
+  return saveStageWeights(projectId, nuevos);
 }
 
 // Elimina la carta Gantt completa (todas las etapas del proyecto).
