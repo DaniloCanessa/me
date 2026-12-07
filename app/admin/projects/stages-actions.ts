@@ -109,6 +109,7 @@ export async function loadStageTemplate(projectId: string, key: string) {
     paralela: !!e.paralela && i > 0,
     responsable: e.responsable ?? null,
     notas: e.notas ?? null,
+    peso_pct: e.peso_pct ?? null,
     avance_pct: 0,
     sort_order: i,
   })));

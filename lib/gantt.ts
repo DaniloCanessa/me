@@ -233,13 +233,13 @@ export function iniciales(nombre: string): string {
 
 // ─── Plantillas de etapas ────────────────────────────────────────────────────
 // "Planta fotovoltaica": la carta armada para COT-2026-122 (nov 2026).
-// `paralela` = parte junto con la etapa anterior.
+// `paralela` = parte junto con la etapa anterior. `peso_pct` = % del avance (suman 100).
 
 export type StageTemplate = {
   key: string;
   label: string;
   descripcion: string;
-  etapas: { nombre: string; duracion_dias: number; paralela?: boolean; responsable?: string; notas?: string }[];
+  etapas: { nombre: string; duracion_dias: number; peso_pct?: number; paralela?: boolean; responsable?: string; notas?: string }[];
 };
 
 export const PLANTILLAS_GANTT: StageTemplate[] = [
@@ -248,21 +248,21 @@ export const PLANTILLAS_GANTT: StageTemplate[] = [
     label: 'Planta fotovoltaica',
     descripcion: 'Solicitud de conexión, compras, montaje, baterías, puesta en marcha, entrega y TE4',
     etapas: [
-      { nombre: 'Solicitud de conexión', duracion_dias: 2, responsable: 'DC' },
-      { nombre: 'Compra de estructura y materiales', duracion_dias: 2, responsable: 'AA' },
-      { nombre: 'Compra de paneles e inversores', duracion_dias: 2, paralela: true, responsable: 'AA' },
-      { nombre: 'Logística y recepción en obra', duracion_dias: 1, responsable: 'AA' },
-      { nombre: 'Preparación de terreno / cubierta', duracion_dias: 1, paralela: true, responsable: 'AA' },
-      { nombre: 'Montaje de estructura de soporte', duracion_dias: 1, paralela: true, responsable: 'AA' },
-      { nombre: 'Instalación de paneles fotovoltaicos', duracion_dias: 2, paralela: true, responsable: 'AA' },
-      { nombre: 'Cableado DC y canalizaciones', duracion_dias: 2, paralela: true, responsable: 'AA' },
-      { nombre: 'Instalación de inversores', duracion_dias: 1, responsable: 'AA' },
-      { nombre: 'Instalación de baterías', duracion_dias: 1, responsable: 'AA' },
-      { nombre: 'Tableros y protecciones AC/DC', duracion_dias: 1, paralela: true, responsable: 'AA' },
-      { nombre: 'Conexión a empalme y puesta a tierra', duracion_dias: 1, paralela: true, responsable: 'AA' },
-      { nombre: 'Pruebas y puesta en marcha', duracion_dias: 1, responsable: 'AA' },
-      { nombre: 'Capacitación y entrega al cliente', duracion_dias: 1, paralela: true, responsable: 'AA' },
-      { nombre: 'Declaración TE4 (SEC) y aviso a la distribuidora', duracion_dias: 60, responsable: 'DC - AA', notas: 'Plazo depende de SEC / distribuidora' },
+      { nombre: 'Solicitud de conexión', duracion_dias: 2, peso_pct: 3, responsable: 'DC' },
+      { nombre: 'Compra de estructura y materiales', duracion_dias: 2, peso_pct: 8, responsable: 'AA' },
+      { nombre: 'Compra de paneles e inversores', duracion_dias: 2, peso_pct: 10, paralela: true, responsable: 'AA' },
+      { nombre: 'Logística y recepción en obra', duracion_dias: 1, peso_pct: 4, responsable: 'AA' },
+      { nombre: 'Preparación de terreno / cubierta', duracion_dias: 1, peso_pct: 4, paralela: true, responsable: 'AA' },
+      { nombre: 'Montaje de estructura de soporte', duracion_dias: 1, peso_pct: 10, paralela: true, responsable: 'AA' },
+      { nombre: 'Instalación de paneles fotovoltaicos', duracion_dias: 2, peso_pct: 15, paralela: true, responsable: 'AA' },
+      { nombre: 'Cableado DC y canalizaciones', duracion_dias: 2, peso_pct: 10, paralela: true, responsable: 'AA' },
+      { nombre: 'Instalación de inversores', duracion_dias: 1, peso_pct: 6, responsable: 'AA' },
+      { nombre: 'Instalación de baterías', duracion_dias: 1, peso_pct: 5, responsable: 'AA' },
+      { nombre: 'Tableros y protecciones AC/DC', duracion_dias: 1, peso_pct: 5, paralela: true, responsable: 'AA' },
+      { nombre: 'Conexión a empalme y puesta a tierra', duracion_dias: 1, peso_pct: 5, paralela: true, responsable: 'AA' },
+      { nombre: 'Pruebas y puesta en marcha', duracion_dias: 1, peso_pct: 5, responsable: 'AA' },
+      { nombre: 'Capacitación y entrega al cliente', duracion_dias: 1, peso_pct: 2, paralela: true, responsable: 'AA' },
+      { nombre: 'Declaración TE4 (SEC) y aviso a la distribuidora', duracion_dias: 60, peso_pct: 8, responsable: 'DC - AA', notas: 'Plazo depende de SEC / distribuidora' },
     ],
   },
 ];
